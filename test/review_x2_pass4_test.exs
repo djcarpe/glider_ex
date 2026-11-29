@@ -1,6 +1,6 @@
 defmodule Glider.ReviewX2Pass4Test do
   # The fourth review of X2: an error that says what happened, options that
-  # would do nothing, and the transaction route's known limit.
+  # would do nothing, and the transaction route (once a known limit).
   use ExUnit.Case, async: false
 
   alias Glider.Structure
@@ -117,69 +117,60 @@ defmodule Glider.ReviewX2Pass4Test do
     end
   end
 
-  # ------------------- 1: the transaction route's cliff, a known limit
+  # ------------------- 1: the transaction route, no longer a cliff
 
-  # Documents a known limit of the handle, stated in Glider.Moved,
-  # Glider.Check.stream/2 and the README: once about as many other
-  # processes use the handle as there are dirty CPU schedulers, a
-  # transaction stalls for as long as they keep calling, each waiting call
-  # timing out after 60 s. The slice that removes the limit turns this test
-  # around.
-  @tag :known_limit
-  @tag timeout: 900_000
-  test "known limit: with that many retrying callers, the transaction route stalls past one timeout" do
-    {:ok, db} = Glider.open()
-    :ok = Structure.install(db)
-    for i <- 1..500, do: Glider.run!(db, "CREATE (:A {i: $i})-[:H]->(:B {i: $i})", i: i)
-    test = self()
-    others = :erlang.system_info(:dirty_cpu_schedulers) + 2
-    # each reader retries after a failure, up to this many, so the test ends
-    retries = 2
+  # This test documented a known limit of the handle (processes waiting for
+  # a transaction held dirty schedulers, so with as many of them as there
+  # are dirty CPU schedulers the transaction stalled for as long as they
+  # kept calling). Waiting now holds no scheduler (Glider.Turn), and the
+  # test is turned around: with that many retrying readers, and with ten
+  # times as many, the transaction route answers as fast as alone, and no
+  # reader times out.
+  for factor <- [1, 10] do
+    test "the transaction route with #{factor}x as many retrying readers as dirty CPU schedulers" do
+      {:ok, db} = Glider.open()
+      :ok = Structure.install(db)
+      for i <- 1..500, do: Glider.run!(db, "CREATE (:A {i: $i})-[:H]->(:B {i: $i})", i: i)
+      test = self()
+      others = (:erlang.system_info(:dirty_cpu_schedulers) + 2) * unquote(factor)
 
-    readers =
-      for _ <- 1..others do
-        spawn(fn ->
-          Enum.reduce_while(Stream.cycle([:read]), 0, fn _, failed ->
-            try do
-              Glider.all(db, "MATCH (n:A) RETURN count(n)")
-              {:cont, failed}
-            rescue
-              e in Glider.Error ->
-                send(test, {:failed, e.message})
-                if failed + 1 < retries, do: {:cont, failed + 1}, else: {:halt, :done}
-            end
+      route = fn ->
+        :timer.tc(fn ->
+          Glider.transaction(db, fn ->
+            {:ok, answer} = Structure.stream(db, :colors, depth: 1, limit: 100)
+            length(Enum.to_list(answer))
           end)
         end)
       end
 
-    Process.sleep(200)
+      {alone, {:ok, 1000}} = route.()
 
-    {us, r} =
-      :timer.tc(fn ->
-        Glider.transaction(db, fn ->
-          {:ok, answer} = Structure.stream(db, :colors, depth: 1, limit: 100)
-          length(Enum.to_list(answer))
-        end)
-      end)
-
-    Enum.each(readers, &Process.exit(&1, :kill))
-
-    # the answer is right, but the stall outlasted one 60 s timeout because
-    # the callers came back, and their calls timed out
-    assert {:ok, 1000} = r
-    assert us > 90_000_000, "#{div(us, 1000)} ms: the limit may be gone; turn this test around"
-
-    failures =
-      Stream.repeatedly(fn ->
-        receive do
-          {:failed, m} -> m
-        after
-          0 -> nil
+      readers =
+        for _ <- 1..others do
+          spawn(fn ->
+            Stream.repeatedly(fn ->
+              case Glider.query(db, "MATCH (n:A) RETURN count(n)") do
+                {:ok, _} -> :ok
+                {:error, e} -> send(test, {:failed, e})
+              end
+            end)
+            |> Stream.run()
+          end)
         end
-      end)
-      |> Enum.take_while(& &1)
 
-    assert length(failures) > others
-    assert Enum.all?(failures, &(&1 == "timed out waiting for another process's transaction"))
+      Process.sleep(200)
+      {us, r} = route.()
+      Enum.each(readers, &Process.exit(&1, :kill))
+
+      IO.puts(
+        "transaction route: alone #{div(alone, 1000)} ms, with #{others} retrying readers #{div(us, 1000)} ms"
+      )
+
+      assert {:ok, 1000} = r
+      # it waits its turn behind the readers' calls in the line, then runs
+      # as fast as alone; nowhere near a 60 s timeout
+      assert us < 10_000_000
+      refute_received {:failed, _}
+    end
   end
 end
