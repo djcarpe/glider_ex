@@ -144,7 +144,10 @@ defmodule Glider.Check do
   Consumed in any way, the answer gives the reports of one whole run about
   that one state, or raises: `Glider.Moved` if the database moved after
   the first slice (any committed write; see `Glider.Moved` for the ways to
-  an answer on a busy database: here, run it inside `Glider.transaction/2`),
+  an answer on a busy database: here, run it inside `Glider.transaction/2`,
+  on a handle with few concurrent users: with about as many other
+  processes on the handle as dirty I/O schedulers, that stalls for 60 s and
+  their calls time out),
   `Glider.Error` on a failure (a budget stop). With `partial: true` it
   gives every report whatever the database does, each saying
   `fresh: :stale` once it moved, and a run stopped by a failure can be

@@ -52,10 +52,9 @@ defmodule Glider.ReviewX2Pass3Test do
       _ = name
       assert Exception.message(e) =~ "keep the answer"
 
-      # and the comprehension a caller would write raises too
-      {:ok, answer} = Structure.stream(db, :templates, opts ++ [limit: 5])
-      # (the database is now stale for the dictionary: a second slice is refused)
-      assert_raise Glider.Moved, fn -> for %{"root" => r} <- answer, do: r end
+      # the dictionary is now stale: a stream of it is refused before any row
+      assert {:error, %Glider.Structure.StaleRecord{}} =
+               Structure.stream(db, :templates, opts ++ [limit: 5])
 
       # without a write, the whole answer
       {db, opts} = instances_db()
@@ -69,7 +68,7 @@ defmodule Glider.ReviewX2Pass3Test do
     {:ok, first} = Structure.templates(db, opts ++ [limit: 5])
     Glider.run!(db, "MATCH (s:S {code: 'S5'}) DETACH DELETE s")
 
-    assert {:error, %Glider.Moved{}} =
+    assert {:error, %Glider.Structure.StaleRecord{}} =
              Structure.templates(db, opts ++ [limit: 5, after: first.after])
 
     assert {:ok, %Slice{fresh: :stale}} =
@@ -84,7 +83,7 @@ defmodule Glider.ReviewX2Pass3Test do
     {:ok, first} = Structure.read(db, "c", identity: "code", limit: 5)
     Glider.run!(db, "MATCH (a:A {code: 'A9'}) SET a.code = 'renamed'")
 
-    assert {:error, %Glider.Moved{}} =
+    assert {:error, %Glider.Structure.StaleRecord{}} =
              Structure.read(db, "c", identity: "code", limit: 5, after: first.after)
 
     # without identity: the kept rows alone, one keeping, and it says stale

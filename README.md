@@ -252,10 +252,24 @@ another record being kept or dropped (not a write that changes nothing, a
 read, or a rolled-back transaction), so on a database written all the time
 an answer of several slices read from the graph will move. The ways to one
 state, in order: keep the answer (`colors(store:)`) and read the kept
-record, whose rows are one keeping however the graph moves; read it inside
-`Glider.transaction/2`, which makes every other user of the handle wait
-until it ends; or accept a mixed answer by name (`Glider.Moved` has the
-examples).
+record, whose rows are one keeping however the graph moves; on a handle
+with few concurrent users, read it inside `Glider.transaction/2`, which
+makes every other user of the handle wait until it ends; or accept a mixed
+answer by name (`Glider.Moved` has the examples). The transaction route
+has a cliff: with about as many other processes on the handle as the BEAM
+has dirty I/O schedulers (10 by default) or more, the waiters take all of
+them, everything stalls for 60 s and their calls fail with "timed out
+waiting for another process's transaction" (a known limit of the handle,
+with its own fix to come).
+
+An answer that reads a kept record and the graph together (a dictionary's
+instances, reads with `identity:`) whose record is not fresh cannot be
+shown to be about one state past its first slice:
+`{:error, %Glider.Structure.StaleRecord{}}` says so, distinct from
+`Glider.Moved` (keep the record again, ask in one call, or accept a mixed
+answer). Options that would do nothing in a combination (`colors:` without
+`by: :colors`, hierarchy options with `dictionary:`, `fresh:` without a
+kept record) are refused before anything is sent.
 
 The journal never answers "nothing changed" when it cannot answer: asked
 about a revision it no longer (or never) covers, `since/3` returns
@@ -524,8 +538,14 @@ already written against it:
   `Structure.stream/3` refuses `store:`, `write:` and `mixed:`.
 - `templates/2`, `expand/3` and `plan/2` given `dictionary:`, and `read/3`
   or `classes/2` given `identity:`, read the graph as well as the kept
-  record: continued after the database moved while the record is not
-  fresh, they are `{:error, %Glider.Moved{}}` unless `mixed: true`.
+  record: continued while the record is not fresh, they are
+  `{:error, %Glider.Structure.StaleRecord{}}` (or, in a stream that began
+  fresh, `Glider.Moved`) unless `mixed: true`.
+- Options that did nothing in a combination are refused: `colors:` without
+  `by: :colors` in `classes/2`, `fresh:` without a kept record, the
+  hierarchy options with `dictionary:`, `root:`/`dictionary:`/`fresh:` in
+  `expand/3` of a chain, `keys:` for classes by colours, `depth:`/`props:`
+  for classes by neighbours.
 - `Glider.Changes.release/3` returns `%{released:, more:, oldest:}` from
   the engine's row (`oldest` is new; `more` was guessed from counts).
 - `Glider.Check.Report` gains `revision` and `fresh`.

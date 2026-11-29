@@ -6,10 +6,13 @@ defmodule Glider.Moved do
 
   It comes from answers computed in the call (`Glider.Check.run/2`, and
   `Glider.Structure`'s colours, classes, templates, paths, plan and expand
-  without a kept record), and from answers that read a kept record and the
-  graph together (`templates/2`, `expand/3` and `plan/2` given
-  `dictionary:`, `read/3` and `classes/2` given `identity:`) when the
-  record is not fresh at a later slice. It is returned as
+  without a kept record), and from a stream of an answer that reads a kept
+  record and the graph together (`templates/2`, `expand/3` and `plan/2`
+  given `dictionary:`, `read/3` and `classes/2` given `identity:`) whose
+  record was fresh at its first slice and is not at a later one. An answer
+  of that kind whose record was not fresh to begin with is
+  `Glider.Structure.StaleRecord` instead: nothing need have moved, but one
+  state cannot be shown. It is returned as
   `{:error, %Glider.Moved{}}` by a call continued with `after:`, and
   raised by a stream's answer.
 
@@ -40,10 +43,22 @@ defmodule Glider.Moved do
        is read as kept rows alone. A dictionary's instances, and anything
        read with `identity:`, are worked out from the graph at each slice,
        and `Glider.Check.run/2` and paths cannot be kept: use route 2.
-    2. **Read it inside a transaction.** `Glider.transaction/2` holds the
-       handle for the whole answer, so no other process writes until it
-       ends; every other user of the handle waits that long (and gives up
-       after 60 s):
+    2. **Read it inside a transaction**, on a handle with few concurrent
+       users. `Glider.transaction/2` holds the handle for the whole
+       answer, so no other process writes until it ends. Inside a transaction no other process can use the handle until it
+       ends, and each one that tries waits on a dirty I/O scheduler: on a
+       handle used by about as many other processes as the BEAM has dirty
+       I/O schedulers (`:erlang.system_info(:dirty_io_schedulers)`, 10 by
+       default) or more, the waiters take every one of them, the
+       transaction itself cannot run its next statement, and everything
+       stalls for 60 s, after which waiting calls fail with "timed out
+       waiting for another process's transaction" (with 12 other
+       processes reading, a 1,000-row answer took 60 s; with 4, 29 ms).
+       This route is for handles with few concurrent users. (A known
+       limit of the handle, older than these functions, with its own fix
+       to come.)
+
+
 
            {:ok, rows} =
              Glider.transaction(db, fn ->
@@ -68,7 +83,9 @@ defmodule Glider.Moved do
     "#{p}: the database moved after this answer's first slice (at revision #{r}): any " <>
       "committed write counts, other kept records included, so its slices would describe " <>
       "two states. To get one state: keep the answer (store:) and read the kept record; " <>
-      "or read it inside Glider.transaction/2 (other users of the handle wait meanwhile); " <>
+      "or, on a handle with few concurrent users, read it inside Glider.transaction/2 (with " <>
+      "about as many other processes on the handle as dirty I/O schedulers, it stalls for " <>
+      "60 s and their calls time out); " <>
       "or accept a mixed answer with mixed: true (partial: true for a stream)"
   end
 end

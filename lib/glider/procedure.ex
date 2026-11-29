@@ -369,8 +369,14 @@ defmodule Glider.Procedure do
   # With `partial: true` it yields the slices themselves and, when the
   # engine cannot go on, that struct as the last element; only a failure
   # that is not data (a budget stop, a bad argument) raises.
+  #
+  # A `fetch` of arity 2 is also given the first slice's facts (nil for the
+  # first slice itself).
   def answer(procedure, start, fetch, facts, items, same, partial?) do
-    with {:ok, first, end_} <- fetch.(start) do
+    fetch =
+      if is_function(fetch, 2), do: fetch, else: fn cursor, _first -> fetch.(cursor) end
+
+    with {:ok, first, end_} <- fetch.(start, nil) do
       f = facts.(first)
 
       rest =
@@ -381,7 +387,7 @@ defmodule Glider.Procedure do
               {:halt, :done}
 
             {:next, cursor} ->
-              case fetch.(cursor) do
+              case fetch.(cursor, f) do
                 {:ok, slice, e} ->
                   if not partial? do
                     with {:error, ex} <- same.(f, facts.(slice)), do: raise(ex)
