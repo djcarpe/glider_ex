@@ -390,9 +390,15 @@ defmodule Glider do
   slice commits atomically; an error rolls back the current slice.
 
   Refused inside `transaction/2` (it commits on its own, which would commit
-  the transaction's pending writes); the refusal aborts the transaction.
+  the transaction's pending writes), before anything is sent: the error
+  says so, and the transaction carries on.
   """
   def import_file(db, path, opts \\ []) do
+    with :ok <- outside_transaction(db, "Glider.import_file/3"),
+         do: do_import_file(db, path, opts)
+  end
+
+  defp do_import_file(db, path, opts) do
     case Native.import_file(db, path, bytes(Keyword.get(opts, :max_record_bytes, 1 <<< 20))) do
       {:ok, {nodes, edges}} -> {:ok, %{nodes: nodes, edges: edges}}
       {:error, _} = error -> error
@@ -404,12 +410,30 @@ defmodule Glider do
   call and one commit per slice. Errors roll back the whole slice. Call between
   slices to allow queries through; explicit transaction controls are rejected.
 
-  Refused inside `transaction/2`, where it would commit on its own; the
-  refusal aborts the transaction. Run it before or after.
+  Refused inside `transaction/2`, where it would commit on its own, before
+  anything is sent: the error says so and the transaction carries on. Run
+  it before or after.
   """
   def write_batch(db, statements) when is_list(statements) and length(statements) <= 1000 do
-    statements = Enum.map(statements, fn {q, params} -> {q, Map.to_list(stringify(params))} end)
-    Native.write_batch(db, statements)
+    with :ok <- outside_transaction(db, "Glider.write_batch/2") do
+      statements =
+        Enum.map(statements, fn {q, params} -> {q, Map.to_list(stringify(params))} end)
+
+      Native.write_batch(db, statements)
+    end
+  end
+
+  # What commits on its own cannot run inside transaction/2: refused here,
+  # before the engine sees it, so the caller's transaction carries on.
+  defp outside_transaction(db, what) do
+    if Native.in_transaction(db) do
+      {:error,
+       "#{what} commits on its own, so it cannot run inside Glider.transaction/2 " <>
+         "(it would commit the transaction's pending writes); run it before the transaction " <>
+         "begins or after it returns. The transaction is left as it was."}
+    else
+      :ok
+    end
   end
 
   @doc """
@@ -502,16 +526,24 @@ defmodule Glider do
   Commits and returns `{:ok, result}` if `fun` returns normally. Rolls back if
   it raises, throws or exits (and re-raises), or if it calls `rollback/2`
   (returning `{:error, value}`). A statement that fails inside the transaction
-  aborts it: the rest of `fun` still runs, but nothing is committed.
+  aborts it: the engine rolls it back, every later statement in it is
+  refused naming the first failure, and `transaction/2` returns
+  `{:error, "nothing was committed: ... (<the first failure>)"}`, never
+  `{:ok, _}`. The read-only wrappers (`Glider.Changes.since/3`,
+  `Glider.Check.run/2`, the reads of `Glider.Structure`, `health/2`) do not
+  abort it when they are refused or stopped, and an answer that is data (a
+  question the change journal cannot answer, a stale kept record under
+  `fresh: :require`) is not a failure at all.
 
   Calling `transaction/2` while the process already holds a transaction on
   `db` runs `fun` inside it.
 
   Nothing in it commits before it ends: operations that commit on their own
   (`COMPACT`, `import_jsonl/2`, `import_file/3`, `write_batch/2`) are
-  refused inside it with an error, which aborts it like any other. The
-  imports and the batch were refused before too; `COMPACT` used to run and
-  commit the transaction's pending writes, and is now refused. The
+  refused inside it. The imports and the batch are refused before anything
+  is sent, with an error that says to run them before the transaction or
+  after it returns, and the transaction carries on; `COMPACT` is refused by
+  the engine, which aborts the transaction like any failed statement. The
   engine sees the transaction start (glider's `Graph::begin()`), so one it
   rolled back itself (a failed write hook, a memory graph past
   `:max_memory`) cannot commit in part either.
@@ -594,15 +626,17 @@ defmodule Glider do
       {"type":"node","id":1,"labels":["Person"],"props":{"name":"Ada"}}
       {"type":"edge","from":1,"to":2,"label":"KNOWS","props":{}}
 
-  Refused inside `transaction/2` (an import commits on its own); the
-  refusal aborts the transaction.
+  Refused inside `transaction/2` (an import commits on its own), before
+  anything is sent: the error says so, and the transaction carries on.
   """
   @spec import_jsonl(db(), String.t()) ::
           {:ok, {non_neg_integer(), non_neg_integer()}} | {:error, String.t()}
   def import_jsonl(db, jsonl) when is_binary(jsonl) do
-    instrument(:import, %{db: db, bytes: byte_size(jsonl)}, fn ->
-      Native.import_jsonl(db, jsonl)
-    end)
+    with :ok <- outside_transaction(db, "Glider.import_jsonl/2") do
+      instrument(:import, %{db: db, bytes: byte_size(jsonl)}, fn ->
+        Native.import_jsonl(db, jsonl)
+      end)
+    end
   end
 
   @doc "Dump the whole graph as JSON Lines, re-importable by `import_jsonl/2`."

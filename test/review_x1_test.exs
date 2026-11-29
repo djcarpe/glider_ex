@@ -299,18 +299,18 @@ defmodule Glider.ReviewX1Test do
   end
 
   @tag :tmp_dir
-  test "self-committing calls inside a transaction are refused and commit nothing", %{
+  test "self-committing calls inside a transaction are refused, saying why and what to do", %{
     tmp_dir: dir
   } do
     line = ~s({"type":"node","id":1,"labels":["J"],"props":{}})
     jl = Path.join(dir, "in.jsonl")
     File.write!(jl, line <> "\n")
 
+    # refused before anything is sent: the transaction carries on and commits
     ops = [
       import_jsonl: fn db -> Glider.import_jsonl(db, line) end,
       import_file: fn db -> Glider.import_file(db, jl) end,
-      write_batch: fn db -> Glider.write_batch(db, [{"CREATE (:W)", %{}}]) end,
-      compact: fn db -> Glider.run(db, "COMPACT") end
+      write_batch: fn db -> Glider.write_batch(db, [{"CREATE (:W)", %{}}]) end
     ]
 
     for {name, op} <- ops do
@@ -320,14 +320,68 @@ defmodule Glider.ReviewX1Test do
         Glider.transaction(db, fn ->
           Glider.run!(db, "CREATE (:Before)")
           assert {:error, reason} = op.(db)
-          assert reason =~ "commits on its own" or reason =~ "cannot join", "#{name}: #{reason}"
+          assert reason =~ "commits on its own", "#{name}: #{reason}"
+          assert reason =~ "run it before the transaction begins or after it returns"
           :done
         end)
 
-      assert {:error, _} = tx
-      assert count(db) == 0, "#{name} committed"
+      assert {:ok, :done} = tx
+      assert count(db) == 1, "#{name}: the transaction's own write"
       Glider.close(db)
     end
+
+    # COMPACT is refused by the engine, which ends the transaction: nothing
+    # is committed, and transaction/2 says so with the first failure
+    {:ok, db} = Glider.open(Path.join(dir, "compact.gldb"))
+
+    tx =
+      Glider.transaction(db, fn ->
+        Glider.run!(db, "CREATE (:Before)")
+        assert {:error, reason} = Glider.run(db, "COMPACT")
+        assert reason =~ "commits on its own"
+        assert {:error, later} = Glider.run(db, "CREATE (:After)")
+        assert later =~ "aborted by an earlier error"
+        :done
+      end)
+
+    assert {:error, "nothing was committed: " <> why} = tx
+    assert why =~ "commits on its own"
+    assert count(db) == 0
+  end
+
+  test "a statement stopped by its budget after writing spends the transaction" do
+    {:ok, db} = Glider.open()
+    :ok = Glider.Structure.install(db)
+    for i <- 1..200, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
+
+    tx =
+      Glider.transaction(db, fn ->
+        Glider.run!(db, "CREATE (:Mine)")
+
+        assert {:error, "statement stopped: " <> _} =
+                 Glider.Structure.colors(db, store: "k", max_steps: 10)
+
+        :done
+      end)
+
+    assert {:error, "nothing was committed: " <> _} = tx
+    assert count(db) == 200
+    assert {:ok, []} = Glider.Structure.stored(db)
+
+    # a stopped read leaves the transaction to commit
+    {:ok, _} = Glider.Structure.colors(db, store: "k")
+
+    assert {:ok, :done} =
+             Glider.transaction(db, fn ->
+               Glider.run!(db, "CREATE (:Mine)")
+
+               assert {:error, "statement stopped: " <> _} =
+                        Glider.Structure.read(db, "k", max_steps: 2)
+
+               :done
+             end)
+
+    assert count(db) == 201
   end
 
   # ------------------------------------------------- lows left by the review

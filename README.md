@@ -183,7 +183,12 @@ case Glider.Changes.since(db, kept_revision) do
 end
 
 # large answers, a slice at a time, with the handle free in between
-db |> Glider.Changes.stream(kept_revision) |> Stream.chunk_every(100) |> Enum.each(&reembed/1)
+db
+|> Glider.Changes.stream(kept_revision)
+|> Enum.each(fn
+  %Glider.Changes.Slice{changes: changes} -> reembed(changes)
+  %Glider.Changes.Unanswerable{} -> rebuild_all()
+end)
 
 # is it whole? edges, adjacency, membership, counters, indexes, derived data
 :ok = Glider.Check.install(db)
@@ -193,8 +198,8 @@ db |> Glider.Check.stream(limit: 100_000) |> Stream.flat_map(& &1.findings) |> E
 # which nodes are the same shape? describe a selection shortly and exactly
 :ok = Glider.Structure.install(db)
 {:ok, %Glider.Structure.Plan{}} = Glider.Structure.plan(db, types: ["HAS_SIDE", "HAS_ELEMENT"], store: "plant")
-{:ok, dictionary} = Glider.Structure.dictionary_text(db, "plant")   # give it to a model once
-{:ok, %Glider.Structure.Compact{text: text, hash: hash, fresh: true}} =
+{:ok, %{text: dictionary}} = Glider.Structure.dictionary_text(db, "plant")   # give it to a model once
+{:ok, %Glider.Structure.Compact{text: text, hash: hash, kept: kept, fresh: :fresh}} =
   Glider.Structure.compact(db, station_node_ids, "plant")             # "# glider-compact/1 dictionary <hash>"
 
 # before relying on it at all
@@ -203,21 +208,35 @@ db |> Glider.Check.stream(limit: 100_000) |> Stream.flat_map(& &1.findings) |> E
 
 Everything about an answer in slices (`Glider.Changes.since/3`,
 `Glider.Check.run/2` and the sliced `Glider.Structure` calls) is read from
-the row the engine ends it with: whether it answered, whether the slice is
-complete, the one cursor to continue from and, for the journal, the
-watermark it is complete up to. Nothing is read from the engine's message.
+the row the engine ends it with, in the same statement as the rows: whether
+it answered and why not, whether the slice is complete, the one cursor to
+continue from, for the journal the watermark it is complete up to, and for
+everything else which keeping of a kept record was read (`kept`), the
+revision it reflects and whether it is fresh. Nothing is read from the
+engine's message, no read runs a second statement or opens a transaction,
+and an end row that breaks the engine's contract is an error that says how.
 A cursor is opaque: pass it back exactly as given, with the same other
-options, to the same database. The streams follow it and stop on the slice
-that says it is complete.
+options, to the same database.
+
+The streams (`Glider.Changes.stream/3`, `Glider.Check.stream/2`,
+`Glider.Structure.stream/3`) yield the slices themselves, follow the
+cursor, and end after the slice that says it is complete. When the engine
+cannot go on, the last element is a struct saying why, as data (never
+raised, never an empty stream): `Glider.Changes.Unanswerable` (the journal),
+`Glider.Structure.Replaced` (a kept record kept again or dropped between
+two slices), `Glider.Structure.Stale` (`fresh: :require` on a stale kept
+record) or `Glider.Structure.KeepAgain` (a colouring kept by an older
+build). An answer computed in the call goes on when the database moves
+and says `fresh: :stale` from then on. A failure (a budget stop) raises
+`Glider.Error`; start the stream again with `after:` set to the last
+slice's `after` to carry on.
 
 The journal never answers "nothing changed" when it cannot answer: asked
 about a revision it no longer (or never) covers, `since/3` returns
 `{:error, %Glider.Changes.Unanswerable{}}` with the engine's reason
 (`:not_installed`, `:installed`, `:released`, `:cap`, `:cleared`, `:reset`,
-`:ahead`, `:restarting`) and the oldest revision it does cover, and
-`stream/3` raises it from whichever slice meets it, also when the journal
-stops answering between two slices. An empty list of changes always means
-nothing changed.
+`:ahead`, `:restarting`) and the oldest revision it does cover. An empty
+list of changes always means nothing changed.
 
 Inside a transaction `since/3` and `stream/3` answer about committed
 changes only: the transaction's pending writes are not listed, the
@@ -228,11 +247,13 @@ a change committed between two slices to an id already passed is listed by
 the next question from it.
 
 `Glider.Structure` reports and never merges. Rows are maps keyed by the
-engine's column names; kept colourings and dictionaries say the revision
-they were made at and whether they are fresh, and `fresh: :require` refuses
-a stale one with `{:error, %Glider.Structure.Stale{}}`. A compact text
-written with a kept dictionary names it by hash and does not repeat it; a
-stale dictionary costs uses, never truth.
+engine's column names; every read of a kept colouring or dictionary says
+which keeping it read, its revision and whether it is fresh, and
+`fresh: :require` refuses a stale one as data,
+`{:error, %Glider.Structure.Stale{}}`. A compact text written with a kept
+dictionary names it by hash, does not repeat it, and comes with the keeping
+and freshness of the dictionary it used; a stale dictionary costs uses,
+never truth.
 
 `Glider.Check.run/2` reports and never repairs. With no `:checks` it runs the
 six checks of the database (findings of severity `:fault`); `:duplicates`,
@@ -406,6 +427,48 @@ replicated, and pays nothing for it.
 ## Upgrading
 
 Notes for code written against earlier versions of this binding:
+
+From the release before the derived-data work (`Glider.Changes`,
+`Glider.Check` and `Glider.Structure` are new; these are the changes to
+what was there, and to the derived-data API of its pre-release branch):
+
+- A statement that fails inside `Glider.transaction/2` ends it with
+  `{:error, "nothing was committed: ... (<the first failure>)"}`, and every
+  later statement in it is refused naming that failure. A statement
+  stopped by its budget after writing (also inside an extension
+  procedure) is such a failure. Match on the error; never treat the
+  transaction as committed.
+- `import_jsonl/2`, `import_file/3` and `write_batch/2` inside a
+  transaction are refused before anything is sent, with an error saying to
+  run them before the transaction or after it returns, and the transaction
+  carries on (they used to abort it). `COMPACT` inside one is refused by
+  the engine and aborts it.
+- Extension procedures keep `:max_millis` and `:max_steps`: a call that
+  ran to its end now stops with `{:error, "statement stopped: ..."}`.
+- `Glider.revision/2` and `Glider.generation/2` refuse an undocumented
+  option by name. `Glider.stats/1` reports `"integrity_error"` whether or
+  not `health/2` ran first.
+- `Glider.Changes.since/3` works inside a transaction (the
+  `Glider.Changes.InTransaction` refusal is gone). `Unanswerable` has
+  `reason` (the engine's eight journal reasons) and `oldest`; `why` and
+  `:below_oldest` are gone. `Slice` has `complete`.
+- `Glider.Changes.stream/3`, `Glider.Check.stream/2` and
+  `Glider.Structure.stream/3` yield slices, not rows, and end with a
+  struct when the engine cannot go on, instead of raising. They take
+  `:after` to start from a cursor.
+- `Glider.Changes.release/3` returns `%{released:, more:, oldest:}` from
+  the engine's row.
+- In `Glider.Structure`: freshness is `:fresh | :stale | :unknown` on
+  slices, plans and compact texts (`stored/2` and `dictionaries/2` keep a
+  boolean), with `kept` and `revision`; `Stale` carries `kept`, `revision`
+  and `fresh` (no `kind`, `name`); `Replaced` and `KeepAgain` are new;
+  `expand/3` returns a `Slice` and may need several; `dictionary_text/3`
+  returns `%{text:, kept:, revision:, fresh:}`.
+- Requires glider at a05fd7b or later: an older engine's end row has six
+  fields and is refused as breaking the contract.
+
+Earlier:
+
 
 - `COMPACT` inside `Glider.transaction/2` is now refused, and the refusal
   aborts the transaction. It used to run and commit the transaction's

@@ -304,7 +304,8 @@ defmodule GliderTest do
                  :ok
                end)
 
-      assert reason =~ "aborted"
+      assert "nothing was committed: " <> _ = reason
+      assert reason =~ "expected"
       assert {:ok, %{"nodes" => 0}} = Glider.stats(db)
     end
 
