@@ -35,16 +35,18 @@ defmodule Glider.Procedure do
 
     :telemetry.span([:glider, :query], meta, fn ->
       result =
-        Native.query_bounded(
-          db,
-          q,
-          params,
-          Keyword.get(opts, :max_rows, 10_000),
-          Keyword.get(opts, :max_bytes, 8 <<< 20),
-          false,
-          {budget(opts, :max_millis), budget(opts, :max_steps)},
-          Keyword.get(opts, :probe, false)
-        )
+        Glider.Turn.call(db, fn ->
+          Native.query_bounded(
+            db,
+            q,
+            params,
+            Keyword.get(opts, :max_rows, 10_000),
+            Keyword.get(opts, :max_bytes, 8 <<< 20),
+            false,
+            {budget(opts, :max_millis), budget(opts, :max_steps)},
+            Keyword.get(opts, :probe, false)
+          )
+        end)
 
       operation = q |> String.split(" ", parts: 2) |> hd()
 

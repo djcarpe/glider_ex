@@ -39,6 +39,8 @@ defmodule Glider.Native do
   def rollback(_db), do: err()
   def in_transaction(_db), do: err()
   def transaction_failure(_db), do: err()
+  def leave(_db, _ticket), do: err()
+  def waiting(_db), do: err()
   def poll_replication(_db), do: err()
   def replication_sync(_db_path, _url, _opts, _force_snapshot, _enforce_retention), do: err()
   def replication_enforce_retention(_db_path, _url, _opts), do: err()

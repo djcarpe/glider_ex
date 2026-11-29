@@ -21,7 +21,18 @@
 //!    process as the owner; calls from any other process wait until it
 //!    commits or rolls back, so nobody sees or joins half a transaction. The
 //!    owner is monitored: if it dies mid-transaction, the transaction is
-//!    rolled back and the handle freed. It is opened with the engine's
+//!    rolled back and the handle freed.
+//!
+//!    **A waiter holds no scheduler.** A call that finds the handle taken
+//!    (another process's transaction open, or another call running) does
+//!    not wait in here: it joins the handle's line and returns
+//!    `{:error, {:glider_wait, ticket}}` at once, and the Elixir side
+//!    (`Glider.Turn`) waits in `receive` for `{:glider_turn, ticket}`, then
+//!    calls again. The line is first come, first served: when the handle
+//!    comes free its head is sent its turn and nobody else may start until
+//!    it has taken it, left the line (`leave/2`, on its timeout) or died
+//!    (every waiter is monitored). The transaction's owner never queues
+//!    behind the line it caused. It is opened with the engine's
 //!    `Graph::begin()`, so the engine can see it start and end: an operation
 //!    that commits on its own (`COMPACT`, an import, a batch) is refused
 //!    inside it instead of committing its pending writes, and a block the
@@ -48,8 +59,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rustler::{
     Atom, Binary, Encoder, Env, LocalPid, Monitor, Resource, ResourceArc, Term, TermType,
@@ -73,6 +86,11 @@ mod atoms {
         always,
         normal,
         off,
+        glider_wait,
+        glider_turn,
+        granted,
+        left,
+        waiting,
     }
 }
 
@@ -82,9 +100,13 @@ mod atoms {
 /// last reference is collected, so a graph is released — and its file lock
 /// dropped — even if nobody calls `close/1`.
 pub struct DbResource {
+    /// The graph, locked only by the one call that holds the turn (and by
+    /// the few readers below that take it directly for a moment).
     state: Mutex<State>,
-    /// Signalled when a transaction ends.
-    free: Condvar,
+    /// Who may use the graph: the transaction's owner, whether a call is
+    /// running, and the line of waiting processes. Held only for a moment,
+    /// never while a statement runs.
+    sched: Mutex<Sched>,
     /// A memory database's replicators, one per replica (its url and
     /// endpoint), kept with the handle: what each has learned of its backend
     /// outlives a pass, so only the first pass to a replica looks first.
@@ -98,117 +120,305 @@ pub struct DbResource {
 
 struct State {
     graph: Option<Graph>,
-    /// The process holding an open transaction, and its monitor.
-    owner: Option<(LocalPid, Option<Monitor>)>,
-    /// A statement failed inside the transaction: only rollback is allowed.
-    /// The first error that failed a statement inside the transaction.
-    aborted: Option<String>,
 }
 
-/// How long a call waits for another process's transaction to finish.
-const TX_WAIT: Duration = Duration::from_secs(60);
+struct Sched {
+    /// The process holding an open transaction, and its monitor.
+    owner: Option<(LocalPid, Option<Monitor>)>,
+    /// The first error that failed a statement inside the transaction: only
+    /// rollback is allowed.
+    aborted: Option<String>,
+    /// A call holds the turn and is using the graph.
+    running: bool,
+    /// The processes waiting for the handle, in the order they came.
+    line: VecDeque<Waiter>,
+    /// The head of the line, sent its turn and not yet come for it.
+    granted: Option<LocalPid>,
+    /// The owner died while its last call was running: that call's end
+    /// rolls the transaction back.
+    dead_owner: bool,
+}
 
-#[rustler::resource_impl]
-impl Resource for DbResource {
-    fn down<'a>(&'a self, _env: Env<'a>, pid: LocalPid, _monitor: Monitor) {
-        let mut st = self.lock();
-        if st.owner.as_ref().map(|(p, _)| *p == pid).unwrap_or(false) {
-            if let Some(g) = st.graph.as_mut() {
-                // Ends the `begin()` block too.
-                let _ = g.rollback();
-            }
-            st.owner = None;
-            st.aborted = None;
-            self.free.notify_all();
+struct Waiter {
+    pid: LocalPid,
+    ticket: u64,
+    monitor: Option<Monitor>,
+}
+
+/// Tickets are unique across handles, so a turn message names one wait.
+static TICKETS: AtomicU64 = AtomicU64::new(1);
+
+/// Why a call returned without running: it failed, or it must wait for its
+/// turn (`{:glider_wait, ticket}`, which `Glider.Turn` handles).
+pub enum Fail {
+    Msg(String),
+    Wait(u64),
+}
+
+impl From<String> for Fail {
+    fn from(s: String) -> Fail {
+        Fail::Msg(s)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(s: &str) -> Fail {
+        Fail::Msg(s.to_string())
+    }
+}
+
+impl Encoder for Fail {
+    fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        match self {
+            Fail::Msg(m) => m.encode(env),
+            Fail::Wait(t) => (atoms::glider_wait(), *t).encode(env),
         }
     }
 }
 
+/// How a turn message is sent: from a NIF call, through its process-bound
+/// environment; from a monitor's callback, by a thread of our own (the
+/// callback's environment cannot send).
+#[derive(Clone, Copy)]
+enum Via<'a> {
+    Env(Env<'a>),
+    Thread,
+}
+
+fn send_turn(via: Via, pid: LocalPid, ticket: u64) -> bool {
+    match via {
+        Via::Env(env) => env.send(&pid, (atoms::glider_turn(), ticket)).is_ok(),
+        Via::Thread => {
+            std::thread::spawn(move || {
+                let mut owned = rustler::OwnedEnv::new();
+                let _ = owned.send_and_clear(&pid, |e| (atoms::glider_turn(), ticket).encode(e));
+            });
+            true
+        }
+    }
+}
+
+#[rustler::resource_impl]
+impl Resource for DbResource {
+    fn down<'a>(&'a self, _env: Env<'a>, pid: LocalPid, _monitor: Monitor) {
+        let mut s = self.sched();
+        // A waiter that died leaves the line; if it had been sent its turn,
+        // the turn goes to the next.
+        s.line.retain(|w| w.pid != pid);
+        if s.granted == Some(pid) {
+            s.granted = None;
+        }
+        if !matches!(&s.owner, Some((p, _)) if *p == pid) {
+            dispatch(&mut s, Via::Thread, None);
+            return;
+        }
+        if s.running {
+            // Its last call is still running (a killed process's NIF runs to
+            // its end); that call's end rolls back. Nothing blocks here.
+            s.dead_owner = true;
+            return;
+        }
+        s.running = true;
+        drop(s);
+        rollback_dead_owner(self);
+        let mut s = self.sched();
+        s.running = false;
+        dispatch(&mut s, Via::Thread, None);
+    }
+}
+
+/// The owner died: roll its transaction back (this caller holds the turn)
+/// and forget it.
+fn rollback_dead_owner(db: &DbResource) {
+    let mut st = db.lock();
+    if let Some(g) = st.graph.as_mut() {
+        // Ends the `begin()` block too.
+        let _ = g.rollback();
+    }
+    drop(st);
+    let mut s = db.sched();
+    s.owner = None;
+    s.aborted = None;
+    s.dead_owner = false;
+}
+
+/// If the handle is free, send the head of the line its turn. A head that
+/// cannot be sent to (it died) is dropped and the next tried.
+fn dispatch(s: &mut Sched, via: Via, db: Option<(&ResourceArc<DbResource>, Env)>) {
+    while !s.running && s.owner.is_none() && s.granted.is_none() {
+        let Some(head) = s.line.front() else { return };
+        let (pid, ticket) = (head.pid, head.ticket);
+        if send_turn(via, pid, ticket) {
+            s.granted = Some(pid);
+            return;
+        }
+        if let Some(w) = s.line.pop_front() {
+            if let (Some((db, env)), Some(m)) = (db, w.monitor) {
+                env.demonitor(db, &m);
+            }
+        }
+    }
+}
+
+/// The turn on a handle: the graph's lock, held for one call. Letting go
+/// of it hands the handle to the next in line.
+struct Turn<'d, 'e> {
+    st: Option<MutexGuard<'d, State>>,
+    db: &'d ResourceArc<DbResource>,
+    env: Env<'e>,
+    /// The caller holds the open transaction.
+    in_tx: bool,
+}
+
+impl std::ops::Deref for Turn<'_, '_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        self.st.as_ref().expect("held until drop")
+    }
+}
+
+impl std::ops::DerefMut for Turn<'_, '_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.st.as_mut().expect("held until drop")
+    }
+}
+
+impl Drop for Turn<'_, '_> {
+    fn drop(&mut self) {
+        drop(self.st.take());
+        let dead = std::mem::take(&mut self.db.sched().dead_owner);
+        if dead {
+            rollback_dead_owner(self.db);
+        }
+        let mut s = self.db.sched();
+        s.running = false;
+        dispatch(&mut s, Via::Env(self.env), Some((self.db, self.env)));
+    }
+}
+
+/// Take the turn on `db` for the calling process, or join the line and
+/// return `Fail::Wait`. With `peek`, the call only reads what does not
+/// belong to a transaction (`read_error/1`): it waits for a running call
+/// but not for another process's transaction or the line.
+fn enter<'d, 'e>(
+    db: &'d ResourceArc<DbResource>,
+    env: Env<'e>,
+    peek: bool,
+) -> Result<Turn<'d, 'e>, Fail> {
+    let caller = env.pid();
+    let mut s = db.sched();
+    let owner = s.owner.as_ref().map(|(p, _)| *p);
+    let is_owner = owner == Some(caller);
+    let granted_me = s.granted == Some(caller);
+    let free = !s.running
+        && (peek
+            || is_owner
+            || (owner.is_none() && (granted_me || (s.line.is_empty() && s.granted.is_none()))));
+    if !free {
+        if let Some(w) = s.line.iter().find(|w| w.pid == caller) {
+            return Err(Fail::Wait(w.ticket));
+        }
+        let ticket = TICKETS.fetch_add(1, Ordering::Relaxed);
+        let monitor = db.monitor(Some(env), &caller);
+        if monitor.is_none() {
+            return Err(Fail::Msg(
+                "the calling process is not alive; it does not wait for the handle".into(),
+            ));
+        }
+        s.line.push_back(Waiter { pid: caller, ticket, monitor });
+        // Should the handle have come free meanwhile, the head (perhaps
+        // this caller) is sent its turn now.
+        dispatch(&mut s, Via::Env(env), Some((db, env)));
+        return Err(Fail::Wait(ticket));
+    }
+    if granted_me && !peek {
+        s.granted = None;
+        if let Some(i) = s.line.iter().position(|w| w.pid == caller) {
+            if let Some(w) = s.line.remove(i) {
+                if let Some(m) = w.monitor {
+                    env.demonitor(db, &m);
+                }
+            }
+        }
+    }
+    s.running = true;
+    drop(s);
+    let st = db.lock();
+    Ok(Turn { st: Some(st), db, env, in_tx: is_owner })
+}
+
+fn aborted_error(first: &str) -> String {
+    format!("the transaction was aborted by an earlier error ({first}); roll it back")
+}
+
+/// Run `f` on the graph with the turn. Inside the caller's transaction, a
+/// failure aborts it: later calls are refused naming the first failure.
+fn with<T>(
+    db: &ResourceArc<DbResource>,
+    env: Env,
+    f: impl FnOnce(&mut Graph) -> Result<T, String>,
+) -> Result<T, Fail> {
+    let mut turn = enter(db, env, false)?;
+    let in_tx = turn.in_tx;
+    if in_tx {
+        let first = db.sched().aborted.clone();
+        if let Some(first) = first {
+            return Err(Fail::Msg(aborted_error(&first)));
+        }
+    }
+    let r = match turn.graph.as_mut() {
+        Some(g) => f(g),
+        None => Err("this graph is closed".to_string()),
+    };
+    if in_tx {
+        if let Err(e) = &r {
+            db.sched().aborted.get_or_insert_with(|| e.clone());
+        }
+    }
+    r.map_err(Fail::Msg)
+}
+
+/// `with` for a statement that writes nothing (`Glider.health/2`'s): its
+/// failure does not abort the caller's transaction, since nothing of the
+/// transaction was touched (the engine rolls back a block only on a
+/// failed write).
+fn with_probe<T>(
+    db: &ResourceArc<DbResource>,
+    env: Env,
+    f: impl FnOnce(&mut Graph) -> Result<T, String>,
+) -> Result<T, Fail> {
+    let mut turn = enter(db, env, false)?;
+    if turn.in_tx {
+        let first = db.sched().aborted.clone();
+        if let Some(first) = first {
+            return Err(Fail::Msg(aborted_error(&first)));
+        }
+    }
+    match turn.graph.as_mut() {
+        Some(g) => f(g).map_err(Fail::Msg),
+        None => Err(Fail::Msg("this graph is closed".to_string())),
+    }
+}
+
 impl DbResource {
-    /// Take the lock, recovering from poisoning.
+    /// Take the graph's lock, recovering from poisoning.
     ///
     /// A panic inside one call poisons the mutex. Propagating that would turn a
     /// single bad query into a permanently dead handle, so the guard is
     /// recovered instead. glider commits transactionally, so the graph is not
     /// left half-written.
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
 
-    /// The state, once no other process holds a transaction.
-    fn acquire(&self, caller: LocalPid) -> Result<std::sync::MutexGuard<'_, State>, String> {
-        let deadline = Instant::now() + TX_WAIT;
-        let mut st = self.lock();
-        loop {
-            match &st.owner {
-                Some((p, _)) if *p != caller => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err("timed out waiting for another process's transaction".into());
-                    }
-                    st = match self.free.wait_timeout(st, left) {
-                        Ok((g, _)) => g,
-                        Err(poisoned) => poisoned.into_inner().0,
-                    };
-                }
-                _ => return Ok(st),
-            }
-        }
+    fn sched(&self) -> MutexGuard<'_, Sched> {
+        self.sched.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn with<T>(
-        &self,
-        caller: LocalPid,
-        f: impl FnOnce(&mut Graph) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut st = self.acquire(caller)?;
-        let in_tx = st.owner.is_some();
-        if in_tx {
-            if let Some(first) = &st.aborted {
-                return Err(format!(
-                    "the transaction was aborted by an earlier error ({first}); roll it back"
-                ));
-            }
-        }
-        let r = match st.graph.as_mut() {
-            Some(g) => f(g),
-            None => Err("this graph is closed".to_string()),
-        };
-        if in_tx {
-            if let Err(e) = &r {
-                st.aborted.get_or_insert_with(|| e.clone());
-            }
-        }
-        r
-    }
-
-    /// `with` for a statement that writes nothing (`Glider.health/2`'s): its
-    /// failure does not abort the caller's transaction, since nothing of the
-    /// transaction was touched (the engine rolls back a block only on a
-    /// failed write).
-    fn with_probe<T>(
-        &self,
-        caller: LocalPid,
-        f: impl FnOnce(&mut Graph) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut st = self.acquire(caller)?;
-        if st.owner.is_some() {
-            if let Some(first) = &st.aborted {
-                return Err(format!(
-                    "the transaction was aborted by an earlier error ({first}); roll it back"
-                ));
-            }
-        }
-        match st.graph.as_mut() {
-            Some(g) => f(g),
-            None => Err("this graph is closed".to_string()),
-        }
-    }
-
-    fn damage(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+    fn damage(&self) -> MutexGuard<'_, Option<String>> {
         self.damage.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -237,12 +447,15 @@ fn damaged(e: &str) -> String {
 
 fn new_handle(graph: Graph) -> ResourceArc<DbResource> {
     ResourceArc::new(DbResource {
-        state: Mutex::new(State {
-            graph: Some(graph),
+        state: Mutex::new(State { graph: Some(graph) }),
+        sched: Mutex::new(Sched {
             owner: None,
             aborted: None,
+            running: false,
+            line: VecDeque::new(),
+            granted: None,
+            dead_owner: false,
         }),
-        free: Condvar::new(),
         replicators: Mutex::new(HashMap::new()),
         damage: Mutex::new(None),
     })
@@ -717,7 +930,7 @@ fn query_bounded<'a>(
     projection: bool,
     millis_steps: (u64, u64),
     probe: bool,
-) -> Result<Term<'a>, String> {
+) -> Result<Term<'a>, Fail> {
     let q = source_of(q)?;
     let (max_millis, max_steps) = millis_steps;
     let run = |g: &mut Graph| {
@@ -735,7 +948,7 @@ fn query_bounded<'a>(
     if probe {
         // A probe leaves a read error where it finds it: one the engine
         // recorded is moved here first, so the statement cannot take it.
-        db.with_probe(env.pid(), |g| {
+        with_probe(&db, env, |g| {
             if let Some(e) = g.integrity_error() {
                 db.damage().get_or_insert(e);
             }
@@ -749,7 +962,7 @@ fn query_bounded<'a>(
             })
         })
     } else {
-        db.with(env.pid(), |g| {
+        with(&db, env, |g| {
             db.report_damage(Some(q))?;
             run(g)
         })
@@ -766,9 +979,9 @@ fn cursor_open(
     max_bytes: u64,
     max_millis: u64,
     max_steps: u64,
-) -> Result<ResourceArc<CursorResource>, String> {
+) -> Result<ResourceArc<CursorResource>, Fail> {
     let q = source_of(q)?;
-    let cursor = db.with(env.pid(), |g| {
+    let cursor = with(&db, env, |g| {
         db.report_damage(Some(q))?;
         let _lease = workspace(g)?;
         let params = params_of(params, &mut (g.query_memory() / 8))?;
@@ -840,8 +1053,8 @@ fn cursor_close(cursor: ResourceArc<CursorResource>) -> Atom {
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn export_file(env: Env, db: ResourceArc<DbResource>, path: String) -> Result<Atom, String> {
-    db.with(env.pid(), |g| {
+fn export_file(env: Env, db: ResourceArc<DbResource>, path: String) -> Result<Atom, Fail> {
+    with(&db, env, |g| {
         db.report_damage(None)?;
         let _lease = workspace(g)?;
         let file = std::fs::OpenOptions::new()
@@ -862,8 +1075,8 @@ fn import_file(
     db: ResourceArc<DbResource>,
     path: String,
     max_record_bytes: u64,
-) -> Result<(usize, usize), String> {
-    db.with(env.pid(), |g| {
+) -> Result<(usize, usize), Fail> {
+    with(&db, env, |g| {
         db.report_damage(None)?;
         let _lease = workspace(g)?;
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -877,8 +1090,8 @@ fn import_file(
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn write_batch(env: Env, db: ResourceArc<DbResource>, statements: Term) -> Result<usize, String> {
-    db.with(env.pid(), |g| {
+fn write_batch(env: Env, db: ResourceArc<DbResource>, statements: Term) -> Result<usize, Fail> {
+    with(&db, env, |g| {
         db.report_damage(None)?;
         let _lease = workspace(g)?;
         let items: rustler::types::list::ListIterator =
@@ -994,11 +1207,11 @@ fn query<'a>(
     db: ResourceArc<DbResource>,
     q: Binary<'a>,
     params: Term<'a>,
-) -> Result<(Term<'a>, Term<'a>), (String, Term<'a>)> {
+) -> Result<(Term<'a>, Term<'a>), (Fail, Term<'a>)> {
     let nil = atoms::nil().encode(env);
-    let q = source_of(q).map_err(|e| (e, nil))?;
+    let q = source_of(q).map_err(|e| (Fail::Msg(e), nil))?;
     let mut ran = None;
-    let out = db.with(env.pid(), |g| {
+    let out = with(&db, env, |g| {
         ran = Some(g.telemetry_name());
         db.report_damage(Some(q))?;
         let _lease = workspace(g)?;
@@ -1114,8 +1327,8 @@ fn flush_exporter() -> Atom {
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn schema(env: Env, db: ResourceArc<DbResource>) -> Result<String, String> {
-    db.with(env.pid(), api::schema_json)
+fn schema(env: Env, db: ResourceArc<DbResource>) -> Result<String, Fail> {
+    with(&db, env, api::schema_json)
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -1124,8 +1337,8 @@ fn expand<'a>(
     db: ResourceArc<DbResource>,
     id: u64,
     limit: usize,
-) -> Result<Term<'a>, String> {
-    db.with(env.pid(), |g| {
+) -> Result<Term<'a>, Fail> {
+    with(&db, env, |g| {
         if g.node(id).is_none() {
             return Err(format!("no node with id {}", id));
         }
@@ -1145,8 +1358,8 @@ fn import_jsonl(
     env: Env,
     db: ResourceArc<DbResource>,
     jsonl: Binary,
-) -> Result<(usize, usize), String> {
-    db.with(env.pid(), |g| {
+) -> Result<(usize, usize), Fail> {
+    with(&db, env, |g| {
         db.report_damage(None)?;
         let _lease = workspace(g)?;
         if jsonl.len() as u64 > g.query_memory() / 8 {
@@ -1162,8 +1375,8 @@ fn import_jsonl(
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn export_jsonl(env: Env, db: ResourceArc<DbResource>) -> Result<String, String> {
-    db.with(env.pid(), |g| {
+fn export_jsonl(env: Env, db: ResourceArc<DbResource>) -> Result<String, Fail> {
+    with(&db, env, |g| {
         db.report_damage(None)?;
         let _lease = workspace(g)?;
         let mut writer = LimitedWriter {
@@ -1177,8 +1390,8 @@ fn export_jsonl(env: Env, db: ResourceArc<DbResource>) -> Result<String, String>
 
 /// Flushing waits on the filesystem.
 #[rustler::nif(schedule = "DirtyIo")]
-fn checkpoint(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
-    db.with(env.pid(), |g| {
+fn checkpoint(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
+    with(&db, env, |g| {
         if g.uncommitted() > 0 {
             return Err("cannot checkpoint inside a transaction".into());
         }
@@ -1189,15 +1402,15 @@ fn checkpoint(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
 
 /// The storage read error the engine has recorded and not yet reported,
 /// read without clearing it and without touching any transaction (it waits
-/// only for a statement running now, not for another process's
-/// transaction). The engine's own record is taken when read, so it is kept
-/// on the handle, and the next statement reports it as the engine would
-/// have. A native function because reading it through a statement is what
-/// clears it.
+/// only for a call running now, not for another process's transaction or
+/// the line). The engine's own record is taken when read, so it is kept on
+/// the handle, and the next statement reports it as the engine would have.
+/// A native function because reading it through a statement is what clears
+/// it.
 #[rustler::nif(schedule = "DirtyIo")]
-fn read_error(db: ResourceArc<DbResource>) -> Result<Option<String>, String> {
-    let mut st = db.lock();
-    let Some(g) = st.graph.as_mut() else {
+fn read_error(env: Env, db: ResourceArc<DbResource>) -> Result<Option<String>, Fail> {
+    let mut turn = enter(&db, env, true)?;
+    let Some(g) = turn.graph.as_mut() else {
         return Err("this graph is closed".into());
     };
     let mut kept = db.damage();
@@ -1209,43 +1422,40 @@ fn read_error(db: ResourceArc<DbResource>) -> Result<Option<String>, String> {
 
 /// Start a transaction owned by the calling process.
 #[rustler::nif(schedule = "DirtyIo")]
-fn begin(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
+fn begin(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
     let caller = env.pid();
-    let mut st = db.acquire(caller)?;
-    if st.owner.is_some() {
+    let mut turn = enter(&db, env, false)?;
+    if turn.in_tx {
         return Err("a transaction is already open in this process".into());
     }
-    if st.graph.is_none() {
+    if turn.graph.is_none() {
         return Err("this graph is closed".into());
     }
-    // Ownership is tied to a live process before anything is opened. A
-    // caller killed while it waited above is already exiting: it cannot be
-    // monitored, so `down` would never free the handle. Such a caller takes
-    // nothing, and the handle goes to the next waiter. (A caller that dies
-    // after this point is monitored: `down` waits for the lock and rolls
-    // back.)
+    // Ownership is tied to a live process before anything is opened: a
+    // caller that cannot be monitored takes nothing. (A caller that dies
+    // after this point is monitored: `down` rolls back.)
     let Some(mon) = env.monitor(&db, &caller) else {
         return Err("the calling process is not alive; no transaction was opened".into());
     };
-    let g = st.graph.as_mut().expect("checked above");
+    let g = turn.graph.as_mut().expect("checked above");
     // A block the engine can see, not `autocommit = false`: see the header.
     if let Err(e) = g.begin() {
         env.demonitor(&db, &mon);
-        return Err(e.to_string());
+        return Err(Fail::Msg(e.to_string()));
     }
-    st.owner = Some((caller, Some(mon)));
-    st.aborted = None;
+    let mut s = db.sched();
+    s.owner = Some((caller, Some(mon)));
+    s.aborted = None;
     Ok(atoms::ok())
 }
 
-fn end_tx(env: Env, db: &ResourceArc<DbResource>, commit: bool) -> Result<Atom, String> {
-    let caller = env.pid();
-    let mut st = db.acquire(caller)?;
-    if st.owner.is_none() {
+fn end_tx(env: Env, db: &ResourceArc<DbResource>, commit: bool) -> Result<Atom, Fail> {
+    let mut turn = enter(db, env, false)?;
+    if !turn.in_tx {
         return Err("no transaction is open".into());
     }
-    let aborted = st.aborted.take();
-    let r = match st.graph.as_mut() {
+    let aborted = db.sched().aborted.take();
+    let r = match turn.graph.as_mut() {
         Some(g) => {
             // Either ends the `begin()` block and puts autocommit back.
             if commit && aborted.is_none() {
@@ -1256,58 +1466,93 @@ fn end_tx(env: Env, db: &ResourceArc<DbResource>, commit: bool) -> Result<Atom, 
         }
         None => Ok(()),
     };
-    if let Some((_, Some(mon))) = st.owner.take() {
+    let owner = db.sched().owner.take();
+    if let Some((_, Some(mon))) = owner {
         env.demonitor(db, &mon);
     }
-    db.free.notify_all();
-    drop(st);
+    // Letting go of the turn hands the handle to the head of the line.
+    drop(turn);
     r?;
     if let (true, Some(first)) = (commit, aborted) {
-        return Err(format!(
+        return Err(Fail::Msg(format!(
             "nothing was committed: the transaction was rolled back because a statement in it failed ({first})"
-        ));
+        )));
     }
     Ok(atoms::ok())
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn commit(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
+fn commit(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
     end_tx(env, &db, true)
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn rollback(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
+fn rollback(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
     end_tx(env, &db, false)
 }
 
-/// Whether the calling process holds an open transaction on this handle.
 /// The first error that failed a statement of the caller's open
-/// transaction, if one did: such a transaction will not commit.
-#[rustler::nif(schedule = "DirtyIo")]
+/// transaction, if one did: such a transaction will not commit. Reads the
+/// line's state only, held for a moment: a normal scheduler.
+#[rustler::nif]
 fn transaction_failure(env: Env, db: ResourceArc<DbResource>) -> Option<String> {
-    let st = db.lock();
-    match &st.owner {
-        Some((p, _)) if *p == env.pid() => st.aborted.clone(),
+    let s = db.sched();
+    match &s.owner {
+        Some((p, _)) if *p == env.pid() => s.aborted.clone(),
         _ => None,
     }
 }
 
-// Dirty: the state's lock is held while another process's statement runs,
-// so waiting for it must not take a normal scheduler.
-#[rustler::nif(schedule = "DirtyIo")]
+/// Whether the calling process holds an open transaction on this handle.
+#[rustler::nif]
 fn in_transaction(env: Env, db: ResourceArc<DbResource>) -> bool {
-    let st = db.lock();
-    st.owner
+    let s = db.sched();
+    s.owner
         .as_ref()
         .map(|(p, _)| *p == env.pid())
         .unwrap_or(false)
 }
 
+/// How many processes are waiting in the handle's line.
+#[rustler::nif]
+fn waiting(db: ResourceArc<DbResource>) -> usize {
+    db.sched().line.len()
+}
+
+/// A waiter whose time ran out asks to leave the line: `left` if it has
+/// (another process's transaction is open, so the wait was for it),
+/// `granted` if its turn has been sent meanwhile (it calls again), and
+/// `waiting` if what it waits behind is only a running call or the line,
+/// not a transaction (it keeps its place).
+#[rustler::nif]
+fn leave(env: Env, db: ResourceArc<DbResource>, ticket: u64) -> Atom {
+    let caller = env.pid();
+    let mut s = db.sched();
+    if s.granted == Some(caller) {
+        return atoms::granted();
+    }
+    let Some(i) = s.line.iter().position(|w| w.ticket == ticket && w.pid == caller) else {
+        // Not in the line (its turn came and went, or the handle closed):
+        // calling again finds out.
+        return atoms::granted();
+    };
+    let tx = matches!(&s.owner, Some((p, _)) if *p != caller);
+    if !tx {
+        return atoms::waiting();
+    }
+    if let Some(w) = s.line.remove(i) {
+        if let Some(m) = w.monitor {
+            env.demonitor(&db, &m);
+        }
+    }
+    atoms::left()
+}
+
 /// Act on a replicator's request now, for a handle that may sit idle
 /// (see glider's docs/REPLICATION.md).
 #[rustler::nif(schedule = "DirtyIo")]
-fn poll_replication(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
-    db.with(env.pid(), |g| {
+fn poll_replication(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
+    with(&db, env, |g| {
         g.poll_replication().map_err(|e| e.to_string())
     })?;
     Ok(atoms::ok())
@@ -1318,18 +1563,29 @@ fn poll_replication(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Strin
 /// Idempotent.
 #[rustler::nif(schedule = "DirtyIo")]
 fn close(env: Env, db: ResourceArc<DbResource>) -> Atom {
+    // Waits only for a call running now (the graph's lock).
     let mut st = db.lock();
-    let in_tx = st.owner.is_some();
+    let mut s = db.sched();
     if let Some(g) = st.graph.as_mut() {
-        if in_tx {
+        if s.owner.is_some() {
             let _ = g.rollback();
         }
     }
-    if let Some((_, Some(mon))) = st.owner.take() {
+    if let Some((_, Some(mon))) = s.owner.take() {
         env.demonitor(&db, &mon);
     }
+    s.aborted = None;
     st.graph = None;
-    db.free.notify_all();
+    // Everyone in the line is woken: calling again, each is told the graph
+    // is closed.
+    s.granted = None;
+    for w in s.line.drain(..) {
+        if let Some(m) = w.monitor {
+            env.demonitor(&db, &m);
+        }
+        send_turn(Via::Env(env), w.pid, w.ticket);
+    }
+    drop(s);
     drop(st);
     // Its page cache and buffers are free in the allocator: back to the OS.
     glider::budget::after_operation(true);
