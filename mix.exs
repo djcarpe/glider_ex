@@ -8,6 +8,8 @@ defmodule Glider.MixProject do
     [
       app: :glider_ex,
       version: @version,
+      # test/support/ holds modules the tests load, not tests
+      test_ignore_filters: [&String.starts_with?(&1, "test/support/")],
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
