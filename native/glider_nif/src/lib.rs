@@ -1281,6 +1281,17 @@ fn rollback(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
 }
 
 /// Whether the calling process holds an open transaction on this handle.
+/// The first error that failed a statement of the caller's open
+/// transaction, if one did: such a transaction will not commit.
+#[rustler::nif(schedule = "DirtyIo")]
+fn transaction_failure(env: Env, db: ResourceArc<DbResource>) -> Option<String> {
+    let st = db.lock();
+    match &st.owner {
+        Some((p, _)) if *p == env.pid() => st.aborted.clone(),
+        _ => None,
+    }
+}
+
 // Dirty: the state's lock is held while another process's statement runs,
 // so waiting for it must not take a normal scheduler.
 #[rustler::nif(schedule = "DirtyIo")]

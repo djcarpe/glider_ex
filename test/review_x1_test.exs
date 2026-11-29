@@ -330,22 +330,20 @@ defmodule Glider.ReviewX1Test do
       Glider.close(db)
     end
 
-    # COMPACT is refused by the engine, which ends the transaction: nothing
-    # is committed, and transaction/2 says so with the first failure
-    {:ok, db} = Glider.open(Path.join(dir, "compact.gldb"))
+    # a statement that fails ends the transaction: nothing is committed, and
+    # transaction/2 says so with the first failure
+    {:ok, db} = Glider.open(Path.join(dir, "failed.gldb"))
 
     tx =
       Glider.transaction(db, fn ->
         Glider.run!(db, "CREATE (:Before)")
-        assert {:error, reason} = Glider.run(db, "COMPACT")
-        assert reason =~ "commits on its own"
+        assert {:error, reason} = Glider.run(db, "MATCH ((")
         assert {:error, later} = Glider.run(db, "CREATE (:After)")
-        assert later =~ "aborted by an earlier error"
+        assert later =~ "aborted by an earlier error (#{reason})"
         :done
       end)
 
-    assert {:error, "nothing was committed: " <> why} = tx
-    assert why =~ "commits on its own"
+    assert {:error, "nothing was committed: " <> _} = tx
     assert count(db) == 0
   end
 

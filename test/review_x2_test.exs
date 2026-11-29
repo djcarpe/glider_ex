@@ -71,29 +71,57 @@ defmodule Glider.ReviewX2Test do
 
   # ----------------------------- 2: a stream never mixes keepings or states
 
-  test "a stream of a kept colouring kept again between slices ends with Replaced" do
+  defp colouring(n) do
     {:ok, db} = Glider.open()
     :ok = Structure.install(db)
-    for i <- 1..20, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
+    for i <- 1..n, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
+    {:ok, _} = Structure.colors(db, depth: 1, store: "c")
+    db
+  end
+
+  # A stream whose `n`th element, when reached, runs `between` once.
+  defp interrupted(stream, n, between) do
+    Stream.transform(stream, 0, fn x, i ->
+      if i == n, do: between.()
+      {[x], i + 1}
+    end)
+  end
+
+  test "a stream of a kept colouring kept again between slices raises Replaced" do
+    db = colouring(20)
+
+    rekeep = fn ->
+      Glider.run!(db, "MATCH (n:A) CREATE (n)-[:X]->(:B)")
+      {:ok, _} = Structure.colors(db, depth: 1, store: "c")
+    end
+
+    # the review's N2, and the other ways a caller would write it
+    consume = [
+      comprehension: fn s -> for %{"id" => id} <- s, do: id end,
+      to_list: &Enum.to_list/1,
+      flat_map: fn s -> Enum.flat_map(s, &[&1]) end,
+      reduce: fn s -> Enum.reduce(s, 0, fn _, n -> n + 1 end) end,
+      take_while: fn s -> s |> Stream.take_while(fn _ -> true end) |> Enum.to_list() end
+    ]
+
+    for {how, f} <- consume do
+      {:ok, _} = Structure.colors(db, depth: 1, store: "c")
+      stream = db |> Structure.stream({:read, "c"}, limit: 5) |> interrupted(5, rekeep)
+      assert_raise Replaced, fn -> f.(stream) end
+      _ = how
+    end
+
+    # partial: true gives the slices of the first keeping and the cut-off as data
     {:ok, _} = Structure.colors(db, depth: 1, store: "c")
 
     elements =
       db
-      |> Structure.stream({:read, "c"}, limit: 5)
-      |> Stream.with_index()
-      |> Enum.map(fn {element, i} ->
-        if i == 1 do
-          Glider.run!(db, "MATCH (n:A) CREATE (n)-[:X]->(:B)")
-          {:ok, _} = Structure.colors(db, depth: 1, store: "c")
-        end
-
-        element
-      end)
+      |> Structure.stream({:read, "c"}, limit: 5, partial: true)
+      |> interrupted(1, rekeep)
+      |> Enum.to_list()
 
     assert [%Slice{complete: false} = a, %Slice{complete: false} = b, %Replaced{}] = elements
-    # every row handed out is of the one keeping the stream began with
     assert a.kept == b.kept
-    assert (a.rows ++ b.rows) |> Enum.map(& &1["color"]) |> Enum.uniq() |> length() == 1
 
     # dropped between slices: the same
     {:ok, s} = Structure.read(db, "c", limit: 5)
@@ -101,34 +129,61 @@ defmodule Glider.ReviewX2Test do
     assert {:error, %Replaced{}} = Structure.read(db, "c", limit: 5, after: s.after)
   end
 
-  test "a stream of colours computed in the call says when the database moved during it" do
-    {:ok, db} = Glider.open()
-    :ok = Structure.install(db)
-    for i <- 1..20, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
+  test "a computed answer whose database moves between slices is refused, unless mixed is asked for" do
+    db = colouring(20)
+    late = fn -> Glider.run!(db, "CREATE (:Late)") end
 
-    still = db |> Structure.stream(:colors, limit: 5) |> Enum.to_list()
-    assert Enum.all?(still, &(&1.fresh == :fresh))
+    # one state: the whole answer
+    assert length(Enum.to_list(Structure.stream(db, :colors, limit: 5))) == 20
 
-    moved =
+    # the review's N3: flattening a stream that moved
+    for f <- [&Enum.to_list/1, fn s -> for r <- s, do: r end, &Enum.count/1] do
+      stream = db |> Structure.stream(:colors, limit: 5) |> interrupted(5, late)
+      assert_raise Glider.Moved, fn -> f.(stream) end
+    end
+
+    # by hand: the continuation is an error, unless mixed: true
+    {:ok, first} = Structure.colors(db, limit: 5)
+    late.()
+
+    assert {:error, %Glider.Moved{procedure: "structure.colors"}} =
+             Structure.colors(db, limit: 5, after: first.after)
+
+    assert {:ok, %Slice{fresh: :stale}} =
+             Structure.colors(db, limit: 5, after: first.after, mixed: true)
+
+    # partial: true: every slice, each saying how it stands
+    slices =
       db
-      |> Structure.stream(:colors, limit: 5)
-      |> Stream.with_index()
-      |> Enum.map(fn {s, i} ->
-        if i == 0, do: Glider.run!(db, "CREATE (:Late)")
-        s
-      end)
+      |> Structure.stream(:colors, limit: 5, partial: true)
+      |> interrupted(0, late)
+      |> Enum.to_list()
 
-    assert [%Slice{fresh: :fresh} | rest] = moved
-    last = List.last(rest)
-    assert last.complete and last.fresh == :stale
-    assert Enum.all?(rest, &(&1.fresh == :stale))
+    assert [%Slice{fresh: :fresh} | rest] = slices
+    assert List.last(rest).complete and Enum.all?(rest, &(&1.fresh == :stale))
+  end
+
+  test "check.run continued after the database moved is refused, unless mixed is asked for" do
+    {:ok, db} = Glider.open()
+    :ok = Glider.Check.install(db)
+    for i <- 1..20, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
+    {:ok, first} = Glider.Check.run(db, limit: 3)
+    Glider.run!(db, "CREATE (:Late)")
+    assert {:error, %Glider.Moved{}} = Glider.Check.run(db, limit: 3, after: first.after)
+
+    assert {:ok, %{fresh: :stale}} =
+             Glider.Check.run(db, limit: 3, after: first.after, mixed: true)
+
+    stream =
+      db
+      |> Glider.Check.stream(limit: 3)
+      |> interrupted(1, fn -> Glider.run!(db, "CREATE (:L)") end)
+
+    assert_raise Glider.Moved, fn -> Enum.flat_map(stream, & &1.findings) end
   end
 
   test "a kept record that turns stale during an answer goes on and says so" do
-    {:ok, db} = Glider.open()
-    :ok = Structure.install(db)
-    for i <- 1..20, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
-    {:ok, _} = Structure.colors(db, depth: 1, store: "c")
+    db = colouring(20)
     {:ok, %Slice{fresh: :fresh} = first} = Structure.read(db, "c", limit: 5)
     Glider.run!(db, "CREATE (:Late)")
 
@@ -136,6 +191,43 @@ defmodule Glider.ReviewX2Test do
              Structure.read(db, "c", limit: 5, after: first.after)
 
     assert kept == first.kept
+
+    # but not under fresh: :require
+    {:ok, _} = Structure.colors(db, depth: 1, store: "c")
+    {:ok, first} = Structure.read(db, "c", limit: 5, fresh: :require)
+    Glider.run!(db, "CREATE (:Later)")
+
+    assert {:error, %Glider.Structure.Stale{}} =
+             Structure.read(db, "c", limit: 5, fresh: :require, after: first.after)
+  end
+
+  test "a change journal released between slices: every natural reading raises" do
+    {:ok, db} = Glider.open()
+    :ok = Glider.Changes.install(db)
+
+    release = fn ->
+      {:ok, now} = Glider.revision(db)
+      {:ok, _} = Glider.Changes.release(db, now)
+    end
+
+    consume = [
+      # the review's N1
+      comprehension: fn s -> for %Glider.Changes.Change{id: id} <- s, do: id end,
+      to_list: &Enum.to_list/1,
+      reduce: fn s -> Enum.reduce(s, [], &[&1 | &2]) end,
+      take_while: fn s -> s |> Stream.take_while(fn _ -> true end) |> Enum.to_list() end
+    ]
+
+    for {how, f} <- consume do
+      {:ok, from} = Glider.revision(db)
+      for i <- 1..7, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
+
+      stream =
+        db |> Glider.Changes.stream(from, kinds: [:node], limit: 2) |> interrupted(2, release)
+
+      assert_raise Glider.Changes.Unanswerable, fn -> f.(stream) end
+      _ = how
+    end
   end
 
   # ---------------------------------------------- 5: expand in pieces
@@ -163,14 +255,12 @@ defmodule Glider.ReviewX2Test do
 
     assert is_binary(cursor) and rem(length(rows), 25) == 0
 
-    slices =
+    all =
       db
       |> Structure.stream({:expand, t["template"]}, root: roots, types: ["HAS"])
       |> Enum.to_list()
 
-    all = Enum.flat_map(slices, & &1.rows)
     assert length(all) == 25_000
-    assert List.last(slices).complete and length(slices) > 1
     assert all |> Enum.map(& &1["root"]) |> Enum.uniq() |> Enum.sort() == Enum.sort(roots)
   end
 
@@ -181,7 +271,7 @@ defmodule Glider.ReviewX2Test do
     :ok = Structure.install(db)
     for i <- 1..200, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
     {:ok, _} = Structure.colors(db, store: "c")
-    whole = db |> Structure.stream({:read, "c"}, limit: 50) |> Enum.flat_map(& &1.rows)
+    whole = db |> Structure.stream({:read, "c"}, limit: 50) |> Enum.to_list()
 
     {:ok, first} = Structure.read(db, "c", limit: 50)
 
@@ -197,8 +287,72 @@ defmodule Glider.ReviewX2Test do
     rest =
       db
       |> Structure.stream({:read, "c"}, limit: 50, after: first.after)
-      |> Enum.flat_map(& &1.rows)
+      |> Enum.to_list()
 
     assert first.rows ++ rest == whole
+  end
+
+  # ------------------------------ pass 2: every transaction/2 that will not commit
+
+  test "a nested transaction whose part failed returns the error naming the first failure" do
+    {:ok, db} = Glider.open()
+    test = self()
+
+    outer =
+      Glider.transaction(db, fn ->
+        inner =
+          Glider.transaction(db, fn ->
+            Glider.run(db, "CREATE (:I)")
+            Glider.run(db, "BAD")
+            :inner_done
+          end)
+
+        send(test, {:inner, inner})
+
+        # a nested call after the failure says so too, whatever it does
+        send(test, {:later, Glider.transaction(db, fn -> :nothing end)})
+        :outer_done
+      end)
+
+    assert_received {:inner, {:error, "nothing will be committed: " <> inner}}
+    assert inner =~ "unrecognised statement"
+    assert_received {:later, {:error, "nothing will be committed: " <> _}}
+    assert {:error, "nothing was committed: " <> outer_why} = outer
+    assert outer_why =~ "unrecognised statement"
+
+    # and one that succeeds is {:ok, _}
+    assert {:ok, {:ok, {:ok, 1}}} =
+             Glider.transaction(db, fn ->
+               Glider.transaction(db, fn -> Glider.run(db, "CREATE (:Fine)") end)
+             end)
+  end
+
+  # ------------------------- pass 2: one rule for what commits on its own
+
+  @tag :tmp_dir
+  test "checkpoint and COMPACT inside a transaction are refused before anything is sent",
+       %{tmp_dir: dir} do
+    {:ok, db} = Glider.open(Path.join(dir, "c.gldb"))
+
+    assert {:ok, :done} =
+             Glider.transaction(db, fn ->
+               Glider.run!(db, "CREATE (:Mine)")
+
+               for call <- [
+                     fn -> Glider.checkpoint(db) end,
+                     fn -> Glider.run(db, "COMPACT") end,
+                     fn -> Glider.query(db, "  compact ;", %{}, max_rows: 10) end
+                   ] do
+                 assert {:error, reason} = call.()
+                 assert reason =~ "commits on its own"
+                 assert reason =~ "run it before the transaction begins or after it returns"
+               end
+
+               :done
+             end)
+
+    assert {:ok, %{"nodes" => 1}} = Glider.stats(db)
+    assert :ok = Glider.checkpoint(db)
+    assert {:ok, _} = Glider.run(db, "COMPACT")
   end
 end

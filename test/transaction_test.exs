@@ -25,21 +25,19 @@ defmodule Glider.TransactionTest do
   end
 
   @tag :tmp_dir
-  test "on a file too, and a later commit commits nothing", %{tmp_dir: dir} do
+  test "on a file too, COMPACT is refused before anything is sent, and the transaction commits",
+       %{tmp_dir: dir} do
     {:ok, db} = Glider.open(Path.join(dir, "tx.gldb"))
-    {:ok, rev} = Glider.revision(db)
 
-    assert {:error, reason} =
+    assert {:ok, :done} =
              Glider.transaction(db, fn ->
                Glider.run!(db, "CREATE (:Pending)")
-               {:error, _} = Glider.run(db, "COMPACT")
-               Glider.run(db, "CREATE (:After)")
+               {:error, "COMPACT commits on its own" <> _} = Glider.run(db, "COMPACT")
+               Glider.run!(db, "CREATE (:After)")
                :done
              end)
 
-    assert reason =~ "rolled back"
-    assert count(db) == 0
-    assert {:ok, ^rev} = Glider.revision(db)
+    assert count(db) == 2
   end
 
   test "an import or a batch inside a transaction is refused, and the transaction carries on" do

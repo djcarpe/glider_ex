@@ -249,6 +249,10 @@ defmodule Glider do
   end
 
   def query(db, q, params) when is_binary(q) do
+    with :ok <- not_compact(db, q), do: run_query(db, q, params)
+  end
+
+  defp run_query(db, q, params) do
     params = Map.to_list(stringify(params))
     meta = %{db: db, query: q}
 
@@ -283,7 +287,8 @@ defmodule Glider do
   end
 
   def query(db, q, params, opts) when is_binary(q) and is_list(opts) do
-    with {:ok, result} <-
+    with :ok <- not_compact(db, q),
+         {:ok, result} <-
            Native.query_bounded(
              db,
              q,
@@ -423,6 +428,13 @@ defmodule Glider do
     end
   end
 
+  # COMPACT commits on its own, like the imports: the same rule.
+  defp not_compact(db, q) do
+    if q =~ ~r/\A\s*COMPACT\s*;?\s*\z/i,
+      do: outside_transaction(db, "COMPACT"),
+      else: :ok
+  end
+
   # What commits on its own cannot run inside transaction/2: refused here,
   # before the engine sees it, so the caller's transaction carries on.
   defp outside_transaction(db, what) do
@@ -536,14 +548,19 @@ defmodule Glider do
   `fresh: :require`) is not a failure at all.
 
   Calling `transaction/2` while the process already holds a transaction on
-  `db` runs `fun` inside it.
+  `db` runs `fun` inside it, and returns `{:error, "nothing will be
+  committed: ... (<the first failure>)"}` when a statement of the
+  transaction has failed (in `fun` or before it), never `{:ok, _}`: every
+  call that will not commit says so, at every depth.
 
-  Nothing in it commits before it ends: operations that commit on their own
-  (`COMPACT`, `import_jsonl/2`, `import_file/3`, `write_batch/2`) are
-  refused inside it. The imports and the batch are refused before anything
-  is sent, with an error that says to run them before the transaction or
-  after it returns, and the transaction carries on; `COMPACT` is refused by
-  the engine, which aborts the transaction like any failed statement. The
+  Nothing in it commits before it ends. Every operation that commits on its
+  own (`checkpoint/1`, `import_jsonl/2`, `import_file/3`, `write_batch/2`,
+  and a `COMPACT` statement) is refused inside it by one rule: before
+  anything is sent, with an error that names it and says to run it before
+  the transaction begins or after it returns, and the transaction carries
+  on. (Statement text that commits on its own in another form, which this
+  library cannot recognise, is refused by the engine, and that refusal
+  aborts the transaction like any failed statement.) The
   engine sees the transaction start (glider's `Graph::begin()`), so one it
   rolled back itself (a failed write hook, a memory graph past
   `:max_memory`) cannot commit in part either.
@@ -551,7 +568,19 @@ defmodule Glider do
   @spec transaction(db(), (-> result)) :: {:ok, result} | {:error, term()} when result: term()
   def transaction(db, fun) when is_function(fun, 0) do
     if Native.in_transaction(db) do
-      {:ok, fun.()}
+      result = fun.()
+
+      # Joined to the caller's: if a statement failed, nothing in it will
+      # commit, and this call says so as the outermost will.
+      case Native.transaction_failure(db) do
+        nil ->
+          {:ok, result}
+
+        first ->
+          {:error,
+           "nothing will be committed: the transaction was aborted by an earlier error " <>
+             "(#{first}); the outermost transaction/2 rolls it back"}
+      end
     else
       # A span around the whole transaction: with Glider.OpenTelemetry its
       # statements become children of it.
@@ -838,11 +867,15 @@ defmodule Glider do
 
   @doc """
   Fold the write-ahead log into the database pages and reclaim its space.
-  A no-op for in-memory graphs. Not allowed inside a transaction.
+  A no-op for in-memory graphs. Refused inside `transaction/2` before
+  anything is sent, like every operation that commits on its own: the
+  error says so and the transaction carries on.
   """
   @spec checkpoint(db()) :: :ok | {:error, String.t()}
   def checkpoint(db) do
-    instrument(:checkpoint, %{db: db}, fn -> unwrap_ok(Native.checkpoint(db)) end)
+    with :ok <- outside_transaction(db, "Glider.checkpoint/1") do
+      instrument(:checkpoint, %{db: db}, fn -> unwrap_ok(Native.checkpoint(db)) end)
+    end
   end
 
   @doc """
