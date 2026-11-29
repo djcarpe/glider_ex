@@ -9,7 +9,7 @@ defmodule Glider.Procedure do
 
   alias Glider.Native
 
-  @budget [:max_millis, :max_steps]
+  @budget [:max_millis, :max_steps, :wait]
 
   @doc false
   # The options every wrapper takes besides the procedure's own arguments.
@@ -35,18 +35,22 @@ defmodule Glider.Procedure do
 
     :telemetry.span([:glider, :query], meta, fn ->
       result =
-        Glider.Turn.call(db, fn ->
-          Native.query_bounded(
-            db,
-            q,
-            params,
-            Keyword.get(opts, :max_rows, 10_000),
-            Keyword.get(opts, :max_bytes, 8 <<< 20),
-            false,
-            {budget(opts, :max_millis), budget(opts, :max_steps)},
-            Keyword.get(opts, :probe, false)
-          )
-        end)
+        Glider.Turn.call(
+          db,
+          fn ->
+            Native.query_bounded(
+              db,
+              q,
+              params,
+              Keyword.get(opts, :max_rows, 10_000),
+              Keyword.get(opts, :max_bytes, 8 <<< 20),
+              false,
+              {budget(opts, :max_millis), budget(opts, :max_steps)},
+              Keyword.get(opts, :probe, false)
+            )
+          end,
+          Glider.wait(opts)
+        )
 
       operation = q |> String.split(" ", parts: 2) |> hd()
 

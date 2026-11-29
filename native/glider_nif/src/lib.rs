@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustler::{
     Atom, Binary, Encoder, Env, LocalPid, Monitor, Resource, ResourceArc, Term, TermType,
@@ -88,6 +88,12 @@ mod atoms {
         off,
         glider_wait,
         glider_turn,
+        glider_watch,
+        glider_reply,
+        later,
+        transaction,
+        any,
+        abandon,
         granted,
         left,
         waiting,
@@ -116,6 +122,9 @@ pub struct DbResource {
     /// so it is kept here and reported by the next statement instead, as
     /// the engine would have (see `report_damage`).
     damage: Mutex<Option<String>>,
+    /// The metrics last read from the graph (at open, and whenever a
+    /// metrics read found the graph free): a metrics read never waits.
+    metrics: Mutex<Option<(String, DbMetrics)>>,
 }
 
 struct State {
@@ -132,8 +141,12 @@ struct Sched {
     running: bool,
     /// The processes waiting for the handle, in the order they came.
     line: VecDeque<Waiter>,
-    /// The head of the line, sent its turn and not yet come for it.
-    granted: Option<LocalPid>,
+    /// The head of the line, sent its turn and not yet come for it, and
+    /// since when. A turn not taken within its hold is passed on (see
+    /// `pass_over`), so a head that does not come cannot hold the graph.
+    granted: Option<(LocalPid, Instant)>,
+    /// The waiter told to watch the pending turn (the second in line).
+    watched: Option<LocalPid>,
     /// The owner died while its last call was running: that call's end
     /// rolls the transaction back.
     dead_owner: bool,
@@ -143,6 +156,22 @@ struct Waiter {
     pid: LocalPid,
     ticket: u64,
     monitor: Option<Monitor>,
+    /// `close/1`: it goes to the front of the line and does not wait for a
+    /// transaction (it rolls it back).
+    urgent: bool,
+}
+
+/// What a call needs of the handle.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// A call on the graph: waits for another process's transaction and
+    /// for its place in the line.
+    Normal,
+    /// Reads what belongs to no transaction (`read_error/1`): waits only
+    /// for a running call.
+    Peek,
+    /// `close/1`: waits only for a running call, ahead of the line.
+    Close,
 }
 
 /// Tickets are unique across handles, so a turn message names one wait.
@@ -186,15 +215,41 @@ enum Via<'a> {
 }
 
 fn send_turn(via: Via, pid: LocalPid, ticket: u64) -> bool {
+    send_note(via, pid, atoms::glider_turn(), ticket)
+}
+
+fn send_note(via: Via, pid: LocalPid, what: Atom, ticket: u64) -> bool {
     match via {
-        Via::Env(env) => env.send(&pid, (atoms::glider_turn(), ticket)).is_ok(),
+        Via::Env(env) => env.send(&pid, (what, ticket)).is_ok(),
         Via::Thread => {
             std::thread::spawn(move || {
                 let mut owned = rustler::OwnedEnv::new();
-                let _ = owned.send_and_clear(&pid, |e| (atoms::glider_turn(), ticket).encode(e));
+                let _ = owned.send_and_clear(&pid, |e| (what, ticket).encode(e));
             });
             true
         }
+    }
+}
+
+/// While a turn is pending, the second in line is told to watch it: it
+/// waits the hold out and then asks `pass_over/3` to pass the turn on if
+/// it has not been taken. Only the one watcher has a timer, and only while
+/// a turn is pending: an idle line costs nothing.
+fn watch(s: &mut Sched, via: Via) {
+    if s.granted.is_none() {
+        s.watched = None;
+        return;
+    }
+    let Some(second) = s.line.get(1) else {
+        s.watched = None;
+        return;
+    };
+    if s.watched == Some(second.pid) {
+        return;
+    }
+    let (pid, ticket) = (second.pid, second.ticket);
+    if send_note(via, pid, atoms::glider_watch(), ticket) {
+        s.watched = Some(pid);
     }
 }
 
@@ -205,11 +260,15 @@ impl Resource for DbResource {
         // A waiter that died leaves the line; if it had been sent its turn,
         // the turn goes to the next.
         s.line.retain(|w| w.pid != pid);
-        if s.granted == Some(pid) {
+        if matches!(s.granted, Some((p, _)) if p == pid) {
             s.granted = None;
+        }
+        if s.watched == Some(pid) {
+            s.watched = None;
         }
         if !matches!(&s.owner, Some((p, _)) if *p == pid) {
             dispatch(&mut s, Via::Thread, None);
+            watch(&mut s, Via::Thread);
             return;
         }
         if s.running {
@@ -245,11 +304,16 @@ fn rollback_dead_owner(db: &DbResource) {
 /// If the handle is free, send the head of the line its turn. A head that
 /// cannot be sent to (it died) is dropped and the next tried.
 fn dispatch(s: &mut Sched, via: Via, db: Option<(&ResourceArc<DbResource>, Env)>) {
-    while !s.running && s.owner.is_none() && s.granted.is_none() {
+    while !s.running && s.granted.is_none() {
         let Some(head) = s.line.front() else { return };
+        if s.owner.is_some() && !head.urgent {
+            return;
+        }
         let (pid, ticket) = (head.pid, head.ticket);
         if send_turn(via, pid, ticket) {
-            s.granted = Some(pid);
+            s.granted = Some((pid, Instant::now()));
+            s.watched = None;
+            watch(s, via);
             return;
         }
         if let Some(w) = s.line.pop_front() {
@@ -303,15 +367,15 @@ impl Drop for Turn<'_, '_> {
 fn enter<'d, 'e>(
     db: &'d ResourceArc<DbResource>,
     env: Env<'e>,
-    peek: bool,
+    mode: Mode,
 ) -> Result<Turn<'d, 'e>, Fail> {
     let caller = env.pid();
     let mut s = db.sched();
     let owner = s.owner.as_ref().map(|(p, _)| *p);
     let is_owner = owner == Some(caller);
-    let granted_me = s.granted == Some(caller);
+    let granted_me = matches!(s.granted, Some((p, _)) if p == caller);
     let free = !s.running
-        && (peek
+        && (mode != Mode::Normal
             || is_owner
             || (owner.is_none() && (granted_me || (s.line.is_empty() && s.granted.is_none()))));
     if !free {
@@ -325,14 +389,25 @@ fn enter<'d, 'e>(
                 "the calling process is not alive; it does not wait for the handle".into(),
             ));
         }
-        s.line.push_back(Waiter { pid: caller, ticket, monitor });
+        let urgent = mode == Mode::Close;
+        let w = Waiter { pid: caller, ticket, monitor, urgent };
+        if urgent {
+            s.line.push_front(w);
+        } else {
+            s.line.push_back(w);
+        }
         // Should the handle have come free meanwhile, the head (perhaps
-        // this caller) is sent its turn now.
+        // this caller) is sent its turn now; and if a turn is pending, the
+        // second in line watches it.
         dispatch(&mut s, Via::Env(env), Some((db, env)));
+        watch(&mut s, Via::Env(env));
         return Err(Fail::Wait(ticket));
     }
-    if granted_me && !peek {
+    // Whatever kind of call takes the turn, it is taken: the line moves on
+    // when this call ends.
+    if granted_me {
         s.granted = None;
+        s.watched = None;
         if let Some(i) = s.line.iter().position(|w| w.pid == caller) {
             if let Some(w) = s.line.remove(i) {
                 if let Some(m) = w.monitor {
@@ -358,7 +433,7 @@ fn with<T>(
     env: Env,
     f: impl FnOnce(&mut Graph) -> Result<T, String>,
 ) -> Result<T, Fail> {
-    let mut turn = enter(db, env, false)?;
+    let mut turn = enter(db, env, Mode::Normal)?;
     let in_tx = turn.in_tx;
     if in_tx {
         let first = db.sched().aborted.clone();
@@ -387,7 +462,7 @@ fn with_probe<T>(
     env: Env,
     f: impl FnOnce(&mut Graph) -> Result<T, String>,
 ) -> Result<T, Fail> {
-    let mut turn = enter(db, env, false)?;
+    let mut turn = enter(db, env, Mode::Normal)?;
     if turn.in_tx {
         let first = db.sched().aborted.clone();
         if let Some(first) = first {
@@ -446,7 +521,9 @@ fn damaged(e: &str) -> String {
 }
 
 fn new_handle(graph: Graph) -> ResourceArc<DbResource> {
+    let metrics = Some((graph.telemetry_name(), graph.telemetry()));
     ResourceArc::new(DbResource {
+        metrics: Mutex::new(metrics),
         state: Mutex::new(State { graph: Some(graph) }),
         sched: Mutex::new(Sched {
             owner: None,
@@ -454,6 +531,7 @@ fn new_handle(graph: Graph) -> ResourceArc<DbResource> {
             running: false,
             line: VecDeque::new(),
             granted: None,
+            watched: None,
             dead_owner: false,
         }),
         replicators: Mutex::new(HashMap::new()),
@@ -1275,26 +1353,30 @@ fn telemetry_snapshot(env: Env) -> Term {
     )
 }
 
-/// `(name, metrics)` for each open handle. Takes each graph's mutex (not the
-/// transaction: counters are fine to read mid-transaction), which a long
-/// query holds — hence the dirty schedulers below.
+/// `(name, metrics)` for each open handle. A metrics read never waits (it
+/// is scraped on a timer by something that cannot know a long statement is
+/// running): it reads the graph when nobody is using it, and otherwise
+/// reports what the last read found (at open, at the latest).
 fn db_list(dbs: &[ResourceArc<DbResource>]) -> Vec<(String, DbMetrics)> {
-    dbs.iter()
-        .filter_map(|db| {
-            let st = db.lock();
-            st.graph
-                .as_ref()
-                .map(|g| (g.telemetry_name(), g.telemetry()))
-        })
-        .collect()
+    dbs.iter().filter_map(|db| metrics_of(db)).collect()
+}
+
+fn metrics_of(db: &DbResource) -> Option<(String, DbMetrics)> {
+    if let Ok(st) = db.state.try_lock() {
+        let fresh = st.graph.as_ref().map(|g| (g.telemetry_name(), g.telemetry()));
+        drop(st);
+        let mut kept = db.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        *kept = fresh.clone();
+        return fresh;
+    }
+    db.metrics.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// One graph's counts, size, cache and commit counters.
 #[rustler::nif(schedule = "DirtyIo")]
 fn db_metrics(env: Env, db: ResourceArc<DbResource>) -> Result<Term, String> {
-    let st = db.lock();
-    let g = st.graph.as_ref().ok_or("this graph is closed")?;
-    Ok(db_metrics_term(env, &g.telemetry_name(), &g.telemetry()))
+    let (name, m) = metrics_of(&db).ok_or("this graph is closed")?;
+    Ok(db_metrics_term(env, &name, &m))
 }
 
 /// Process counters and `dbs` in the Prometheus text format.
@@ -1409,7 +1491,7 @@ fn checkpoint(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
 /// it.
 #[rustler::nif(schedule = "DirtyIo")]
 fn read_error(env: Env, db: ResourceArc<DbResource>) -> Result<Option<String>, Fail> {
-    let mut turn = enter(&db, env, true)?;
+    let mut turn = enter(&db, env, Mode::Peek)?;
     let Some(g) = turn.graph.as_mut() else {
         return Err("this graph is closed".into());
     };
@@ -1424,7 +1506,7 @@ fn read_error(env: Env, db: ResourceArc<DbResource>) -> Result<Option<String>, F
 #[rustler::nif(schedule = "DirtyIo")]
 fn begin(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
     let caller = env.pid();
-    let mut turn = enter(&db, env, false)?;
+    let mut turn = enter(&db, env, Mode::Normal)?;
     if turn.in_tx {
         return Err("a transaction is already open in this process".into());
     }
@@ -1450,7 +1532,7 @@ fn begin(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
 }
 
 fn end_tx(env: Env, db: &ResourceArc<DbResource>, commit: bool) -> Result<Atom, Fail> {
-    let mut turn = enter(db, env, false)?;
+    let mut turn = enter(db, env, Mode::Normal)?;
     if !turn.in_tx {
         return Err("no transaction is open".into());
     }
@@ -1525,11 +1607,19 @@ fn waiting(db: ResourceArc<DbResource>) -> usize {
 /// `waiting` if what it waits behind is only a running call or the line,
 /// not a transaction (it keeps its place).
 #[rustler::nif]
-fn leave(env: Env, db: ResourceArc<DbResource>, ticket: u64) -> Atom {
+fn leave(env: Env, db: ResourceArc<DbResource>, ticket: u64, why: Atom) -> Atom {
     let caller = env.pid();
     let mut s = db.sched();
-    if s.granted == Some(caller) {
-        return atoms::granted();
+    let abandon = why == atoms::abandon();
+    let force = abandon || why == atoms::any();
+    if matches!(s.granted, Some((p, _)) if p == caller) {
+        if !abandon {
+            return atoms::granted();
+        }
+        // It will not come for the turn it was sent (it raised): the turn
+        // goes to the next.
+        s.granted = None;
+        s.watched = None;
     }
     let Some(i) = s.line.iter().position(|w| w.ticket == ticket && w.pid == caller) else {
         // Not in the line (its turn came and went, or the handle closed):
@@ -1537,7 +1627,7 @@ fn leave(env: Env, db: ResourceArc<DbResource>, ticket: u64) -> Atom {
         return atoms::granted();
     };
     let tx = matches!(&s.owner, Some((p, _)) if *p != caller);
-    if !tx {
+    if !tx && !force {
         return atoms::waiting();
     }
     if let Some(w) = s.line.remove(i) {
@@ -1545,7 +1635,47 @@ fn leave(env: Env, db: ResourceArc<DbResource>, ticket: u64) -> Atom {
             env.demonitor(&db, &m);
         }
     }
+    if s.watched == Some(caller) {
+        s.watched = None;
+    }
+    dispatch(&mut s, Via::Env(env), Some((&db, env)));
+    watch(&mut s, Via::Env(env));
     atoms::left()
+}
+
+/// The watcher of a pending turn (see `watch`) asks for it to be passed on.
+/// If the head has held its turn untaken for `hold_ms` or more, it goes to
+/// the back of the line (it is still waiting; calling, it finds its place)
+/// and the turn goes to the next: `ok`. If the hold has not run out,
+/// `{later, ms}`. If no turn is pending (it was taken), `ok`.
+#[rustler::nif]
+fn pass_over<'a>(env: Env<'a>, db: ResourceArc<DbResource>, ticket: u64, hold_ms: u64) -> Term<'a> {
+    let caller = env.pid();
+    let mut s = db.sched();
+    let _ = ticket;
+    if let Some((head, at)) = s.granted {
+        if head != caller && !s.running {
+            let hold = Duration::from_millis(hold_ms);
+            let held = at.elapsed();
+            if held < hold {
+                let left = (hold - held).as_millis() as u64 + 1;
+                return (atoms::later(), left).encode(env);
+            }
+            if let Some(i) = s.line.iter().position(|w| w.pid == head) {
+                if let Some(w) = s.line.remove(i) {
+                    s.line.push_back(w);
+                }
+            }
+            s.granted = None;
+            s.watched = None;
+            dispatch(&mut s, Via::Env(env), Some((&db, env)));
+        }
+    }
+    if s.watched == Some(caller) {
+        s.watched = None;
+    }
+    watch(&mut s, Via::Env(env));
+    atoms::ok().encode(env)
 }
 
 /// Act on a replicator's request now, for a handle that may sit idle
@@ -1562,34 +1692,44 @@ fn poll_replication(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail>
 /// lock so the path can be reopened. An open transaction is rolled back.
 /// Idempotent.
 #[rustler::nif(schedule = "DirtyIo")]
-fn close(env: Env, db: ResourceArc<DbResource>) -> Atom {
-    // Waits only for a call running now (the graph's lock).
-    let mut st = db.lock();
-    let mut s = db.sched();
-    if let Some(g) = st.graph.as_mut() {
-        if s.owner.is_some() {
+fn close(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, Fail> {
+    // Waits, in line like any call, only for a call running now: ahead of
+    // the line, and not for another process's transaction (it rolls it
+    // back).
+    let mut turn = enter(&db, env, Mode::Close)?;
+    let owner = {
+        let mut s = db.sched();
+        s.aborted = None;
+        s.dead_owner = false;
+        s.owner.take()
+    };
+    if let Some(g) = turn.graph.as_mut() {
+        if owner.is_some() {
             let _ = g.rollback();
         }
     }
-    if let Some((_, Some(mon))) = s.owner.take() {
+    if let Some((_, Some(mon))) = owner {
         env.demonitor(&db, &mon);
     }
-    s.aborted = None;
-    st.graph = None;
+    turn.graph = None;
+    *db.metrics.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // Everyone in the line is woken: calling again, each is told the graph
     // is closed.
-    s.granted = None;
-    for w in s.line.drain(..) {
-        if let Some(m) = w.monitor {
-            env.demonitor(&db, &m);
+    {
+        let mut s = db.sched();
+        s.granted = None;
+        s.watched = None;
+        for w in s.line.drain(..) {
+            if let Some(m) = w.monitor {
+                env.demonitor(&db, &m);
+            }
+            send_turn(Via::Env(env), w.pid, w.ticket);
         }
-        send_turn(Via::Env(env), w.pid, w.ticket);
     }
-    drop(s);
-    drop(st);
+    drop(turn);
     // Its page cache and buffers are free in the allocator: back to the OS.
     glider::budget::after_operation(true);
-    atoms::ok()
+    Ok(atoms::ok())
 }
 
 #[rustler::nif]
@@ -1883,13 +2023,12 @@ fn restore_report<'a>(env: Env<'a>, r: &glider::replica::RestoreReport) -> Term<
     )
 }
 
-/// The handle's replicator for `url`, configured by `opts` as they are now.
+/// The handle's replicator for `url`, configured by `rc` as it is now.
 fn memory_replicator(
     db: &DbResource,
     url: &str,
-    opts: &HashMap<String, Term>,
+    rc: ReplicaConfig,
 ) -> Result<Arc<Mutex<MemoryReplicator>>, String> {
-    let rc = replica_config(url, opts);
     let backend = stream_config::open_backend(&rc).map_err(|e| e.to_string())?;
     let key = format!("{url}\n{}", rc.endpoint.as_deref().unwrap_or(""));
     let mut reps = db.replicators.lock().unwrap_or_else(|e| e.into_inner());
@@ -1921,11 +2060,40 @@ fn memory_position(db: &DbResource) -> Result<(String, u64), String> {
     Ok((glider::replica::generation_name(&g.generation()), committed))
 }
 
+/// Answer on a thread of our own, not a scheduler: `f` may wait for the
+/// graph's lock (behind a running statement) and for a remote store. The
+/// NIF returns `{:glider_reply, id}` at once and the thread sends
+/// `{:glider_reply, id, result}`, which `Glider.Turn.reply/1` receives.
+fn answer_later<F>(env: Env, f: F) -> Term
+where
+    F: for<'b> FnOnce(Env<'b>) -> Term<'b> + Send + 'static,
+{
+    let pid = env.pid();
+    let id = TICKETS.fetch_add(1, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let mut owned = rustler::OwnedEnv::new();
+        let _ = owned.send_and_clear(&pid, |e| {
+            let r = f(e);
+            (atoms::glider_reply(), id, r).encode(e)
+        });
+    });
+    (atoms::glider_reply(), id).encode(env)
+}
+
+fn outcome_term<'b, T: Encoder>(env: Env<'b>, r: Result<T, String>) -> Term<'b> {
+    match r {
+        Ok(v) => (atoms::ok(), v).encode(env),
+        Err(e) => (rustler::types::atom::error(), e).encode(env),
+    }
+}
+
 /// One pass over a memory database: capture under the handle's mutex,
-/// upload without it, acknowledge under it again — all on this dirty I/O
-/// scheduler. The mutex is taken directly, not through a transaction: a
-/// capture leaves an open transaction out, so a pass need not wait for one.
-#[rustler::nif(schedule = "DirtyIo")]
+/// upload without it, acknowledge under it again, all on a thread of its
+/// own (see `answer_later`): waiting for the mutex behind a running
+/// statement holds no scheduler. The mutex is taken directly, not through
+/// the line: a capture leaves an open transaction out, so a pass need not
+/// wait for one.
+#[rustler::nif]
 fn memory_replication_sync<'a>(
     env: Env<'a>,
     db: ResourceArc<DbResource>,
@@ -1933,55 +2101,78 @@ fn memory_replication_sync<'a>(
     opts: HashMap<String, Term<'a>>,
     force_snapshot: bool,
     enforce_retention: bool,
-) -> Result<Term<'a>, String> {
-    memory_position(&db)?;
-    let rep = memory_replicator(&db, &url, &opts)?;
-    let rep = rep.lock().unwrap_or_else(|e| e.into_inner());
-    let s = rep
-        .sync_with(
-            &mut |f| {
-                let mut st = db.lock();
-                match st.graph.as_mut() {
-                    Some(g) => {
-                        f(g);
-                        Ok(())
-                    }
-                    None => Err(std::io::Error::other("this graph is closed")),
-                }
-            },
-            force_snapshot,
-            enforce_retention,
-        )
-        .map_err(|e| e.to_string())?;
-    let lag = db.lock().graph.as_ref().and_then(|g| rep.lag(g));
-    Ok(sync_report(env, &s, lag))
+) -> Term<'a> {
+    let rc = replica_config(&url, &opts);
+    answer_later(env, move |e| {
+        let pass = || -> Result<(paged::SyncReport, Option<u64>), String> {
+            memory_position(&db)?;
+            let rep = memory_replicator(&db, &url, rc)?;
+            let rep = rep.lock().unwrap_or_else(|e| e.into_inner());
+            let s = rep
+                .sync_with(
+                    &mut |f| {
+                        let mut st = db.lock();
+                        match st.graph.as_mut() {
+                            Some(g) => {
+                                f(g);
+                                Ok(())
+                            }
+                            None => Err(std::io::Error::other("this graph is closed")),
+                        }
+                    },
+                    force_snapshot,
+                    enforce_retention,
+                )
+                .map_err(|e| e.to_string())?;
+            let lag = db.lock().graph.as_ref().and_then(|g| rep.lag(g));
+            Ok((s, lag))
+        };
+        match pass() {
+            Ok((s, lag)) => (atoms::ok(), sync_report(e, &s, lag)).encode(e),
+            Err(m) => (rustler::types::atom::error(), m).encode(e),
+        }
+    })
 }
 
-/// Committed log of a memory database not yet in the backend, in bytes.
-#[rustler::nif(schedule = "DirtyIo")]
-fn memory_replication_lag(
+/// Committed log of a memory database not yet in the backend, in bytes
+/// (on a thread of its own, as `memory_replication_sync`).
+#[rustler::nif]
+fn memory_replication_lag<'a>(
+    env: Env<'a>,
     db: ResourceArc<DbResource>,
     url: String,
-    opts: HashMap<String, Term>,
-) -> Result<u64, String> {
-    let (gen, committed) = memory_position(&db)?;
-    let backend = backend_for(&url, &opts)?;
-    let l = paged::listing(backend.as_ref(), &gen).map_err(|e| e.to_string())?;
-    Ok(stream_memory::lag(&l, committed))
+    opts: HashMap<String, Term<'a>>,
+) -> Term<'a> {
+    let rc = replica_config(&url, &opts);
+    answer_later(env, move |e| {
+        let r = (|| {
+            let (gen, committed) = memory_position(&db)?;
+            let backend = stream_config::open_backend(&rc).map_err(|e| e.to_string())?;
+            let l = paged::listing(backend.as_ref(), &gen).map_err(|e| e.to_string())?;
+            Ok(stream_memory::lag(&l, committed))
+        })();
+        outcome_term(e, r)
+    })
 }
 
 /// Retention for a memory database's replica, never touching the
-/// generation the database is on.
-#[rustler::nif(schedule = "DirtyIo")]
-fn memory_replication_enforce_retention(
+/// generation the database is on (on a thread of its own).
+#[rustler::nif]
+fn memory_replication_enforce_retention<'a>(
+    env: Env<'a>,
     db: ResourceArc<DbResource>,
     url: String,
-    opts: HashMap<String, Term>,
-) -> Result<usize, String> {
-    let (gen, _) = memory_position(&db)?;
+    opts: HashMap<String, Term<'a>>,
+) -> Term<'a> {
     let rc = replica_config(&url, &opts);
-    let backend = stream_config::open_backend(&rc).map_err(|e| e.to_string())?;
-    paged::expire(backend.as_ref(), &gen, rc.retention).map_err(|e| e.to_string())
+    answer_later(env, move |e| {
+        let r = (|| {
+            let (gen, _) = memory_position(&db)?;
+            let backend = stream_config::open_backend(&rc).map_err(|e| e.to_string())?;
+            paged::expire(backend.as_ref(), &gen, rc.retention).map_err(|e| e.to_string())
+        })();
+        outcome_term(e, r)
+    })
 }
 
 /// A memory graph from the newest base at or before `as_of` and the log

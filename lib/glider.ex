@@ -283,7 +283,16 @@ defmodule Glider do
   The statement's own budget: `:max_millis` (how long matching may run) and
   `:max_steps` (how many bindings it may try). Past either, the statement
   stops with `{:error, "statement stopped: …"}` and the database is released;
-  without them it runs to its end, which nothing can interrupt.
+  without them it runs to its end, which nothing can interrupt. The budget
+  covers the statement from when it starts: time spent waiting for the
+  handle (behind another process's transaction or other calls) does not
+  count against `:max_millis`.
+
+  `:wait` (milliseconds) bounds that wait instead: a call still waiting for
+  its turn after it returns `{:error, "timed out waiting for another
+  process's transaction"}` and has left the line. Without it, a wait for
+  another process's transaction ends after 60 s (`config :glider_ex,
+  transaction_wait:`) and a wait behind running calls has no limit.
   """
   def query(db, %Query{} = q, params, opts) do
     {cypher, own} = Query.to_cypher(q)
@@ -293,18 +302,22 @@ defmodule Glider do
   def query(db, q, params, opts) when is_binary(q) and is_list(opts) do
     with :ok <- not_compact(db, q),
          {:ok, result} <-
-           Glider.Turn.call(db, fn ->
-             Native.query_bounded(
-               db,
-               q,
-               Map.to_list(stringify(params)),
-               Keyword.get(opts, :max_rows, 10_000),
-               bytes(Keyword.get(opts, :max_bytes, 8 <<< 20)),
-               Keyword.get(opts, :graph, false),
-               {budget(opts, :max_millis), budget(opts, :max_steps)},
-               false
-             )
-           end) do
+           Glider.Turn.call(
+             db,
+             fn ->
+               Native.query_bounded(
+                 db,
+                 q,
+                 Map.to_list(stringify(params)),
+                 Keyword.get(opts, :max_rows, 10_000),
+                 bytes(Keyword.get(opts, :max_bytes, 8 <<< 20)),
+                 Keyword.get(opts, :graph, false),
+                 {budget(opts, :max_millis), budget(opts, :max_steps)},
+                 false
+               )
+             end,
+             wait(opts)
+           ) do
       {:ok, to_result(result)}
     end
   end
@@ -337,17 +350,37 @@ defmodule Glider do
   def cursor(db, q, params \\ [], opts \\ []) do
     params = Map.to_list(stringify(params))
 
-    Glider.Turn.call(db, fn ->
-      Native.cursor_open(
-        db,
-        q,
-        params,
-        Keyword.get(opts, :max_rows, 1000),
-        bytes(Keyword.get(opts, :max_bytes, 1 <<< 20)),
-        budget(opts, :max_millis),
-        budget(opts, :max_steps)
-      )
-    end)
+    Glider.Turn.call(
+      db,
+      fn ->
+        Native.cursor_open(
+          db,
+          q,
+          params,
+          Keyword.get(opts, :max_rows, 1000),
+          bytes(Keyword.get(opts, :max_bytes, 1 <<< 20)),
+          budget(opts, :max_millis),
+          budget(opts, :max_steps)
+        )
+      end,
+      wait(opts)
+    )
+  end
+
+  @doc false
+  # How long a call is willing to wait for its turn: `wait: ms`, or nil for
+  # the default (see "Concurrency" in the README).
+  def wait(opts) do
+    case Keyword.get(opts, :wait) do
+      nil ->
+        nil
+
+      n when is_integer(n) and n >= 0 ->
+        n
+
+      other ->
+        raise ArgumentError, "wait must be a whole number of milliseconds, got: #{inspect(other)}"
+    end
   end
 
   # 0 is "no budget" to the NIF
@@ -582,8 +615,19 @@ defmodule Glider do
   rolled back itself (a failed write hook, a memory graph past
   `:max_memory`) cannot commit in part either.
   """
-  @spec transaction(db(), (-> result)) :: {:ok, result} | {:error, term()} when result: term()
-  def transaction(db, fun) when is_function(fun, 0) do
+  @spec transaction(db(), (-> result), keyword()) :: {:ok, result} | {:error, term()}
+        when result: term()
+  def transaction(db, fun, opts \\ []) when is_function(fun, 0) and is_list(opts) do
+    case Keyword.keys(opts) -- [:wait] do
+      [] ->
+        open_transaction(db, fun, wait(opts))
+
+      bad ->
+        {:error, "Glider.transaction/3 has no option #{Enum.map_join(bad, ", ", &inspect/1)}"}
+    end
+  end
+
+  defp open_transaction(db, fun, wait) do
     if Native.in_transaction(db) do
       result = fun.()
 
@@ -602,7 +646,7 @@ defmodule Glider do
       # A span around the whole transaction: with Glider.OpenTelemetry its
       # statements become children of it.
       instrument(:transaction, %{db: db}, fn ->
-        with {:ok, :ok} <- Glider.Turn.call(db, fn -> Native.begin(db) end),
+        with {:ok, :ok} <- Glider.Turn.call(db, fn -> Native.begin(db) end, wait),
              do: run_transaction(db, fun)
       end)
     end
@@ -831,12 +875,12 @@ defmodule Glider do
   def health(db, opts \\ []) do
     with {:ok, args, budget} <- Glider.Procedure.split(opts, [:changes], "Glider.health/2"),
          probe = [probe: true] ++ budget,
-         {:ok, read_error} <- Glider.Turn.call(db, fn -> Native.read_error(db) end),
+         {:ok, read_error} <- Glider.Turn.call(db, fn -> Native.read_error(db) end, wait(budget)),
          {:ok, stats} <- stats_bounded(db, budget, [probe: true], "Glider.health/2"),
          {:ok, installed} <- installed_extensions(db, probe),
          {:ok, changes} <-
            changes_status(db, installed, Keyword.get(args, :changes, true), budget),
-         {:ok, later} <- Glider.Turn.call(db, fn -> Native.read_error(db) end) do
+         {:ok, later} <- Glider.Turn.call(db, fn -> Native.read_error(db) end, wait(budget)) do
       memory =
         stats["memory_bytes"] ||
           (stats["cached_pages"] && stats["page_size"] &&
@@ -917,9 +961,18 @@ defmodule Glider do
 
   Safe to call more than once. Any later call on the handle returns
   `{:error, "this graph is closed"}`.
+
+  It waits for a call running now, ahead of the line, and not for another
+  process's transaction: that is rolled back, and everyone in the line is
+  told the graph is closed.
   """
   @spec close(db()) :: :ok
-  def close(db), do: Native.close(db)
+  def close(db) do
+    case Glider.Turn.call(db, fn -> Native.close(db) end) do
+      {:ok, :ok} -> :ok
+      other -> other
+    end
+  end
 
   @doc "The version of the underlying glider engine."
   @spec version() :: String.t()

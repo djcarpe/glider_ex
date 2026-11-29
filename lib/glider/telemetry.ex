@@ -103,7 +103,12 @@ defmodule Glider.Telemetry do
   @spec snapshot() :: map()
   def snapshot, do: Native.telemetry_snapshot()
 
-  @doc "One graph's counts, size, cache, I/O and commit counters."
+  @doc """
+  One graph's counts, size, cache, I/O and commit counters. Never waits:
+  while another call is using the handle it reports the values the last
+  read found (at open, at the latest), as do `prometheus/1`,
+  `otlp_metrics/2` and `emit_db_metrics/1`.
+  """
   @spec metrics(Glider.db()) :: {:ok, db_metrics()} | {:error, String.t()}
   def metrics(db), do: Native.db_metrics(db)
 
