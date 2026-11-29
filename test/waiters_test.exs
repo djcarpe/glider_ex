@@ -20,7 +20,7 @@ defmodule Glider.WaitersTest do
   defp queued(pid) do
     Enum.find_value(1..2_000, fn _ ->
       case Process.info(pid, :current_function) do
-        {:current_function, {Glider.Turn, :wait, 5}} ->
+        {:current_function, {Glider.Turn, :wait, _}} ->
           true
 
         nil ->
@@ -260,5 +260,197 @@ defmodule Glider.WaitersTest do
 
     for _ <- 1..1_000, do: assert_receive({:done, _, {:ok, _}}, 60_000)
     assert Glider.Native.waiting(db) == 0
+  end
+
+  # ------------------------------ readers that used to take the lock directly
+
+  defp long_statement(db, ms) do
+    for i <- 1..1_500, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
+    test = self()
+
+    spawn(fn ->
+      send(test, :long_started)
+
+      Glider.query(db, "MATCH (a:N), (b:N) WHERE a.i = b.i + 100000 RETURN count(*)", %{},
+        max_millis: ms
+      )
+
+      send(test, :long_done)
+    end)
+
+    assert_receive :long_started
+    Process.sleep(50)
+  end
+
+  @tag :tmp_dir
+  test "metrics reads, a replication pass and close behind a long statement hold no scheduler",
+       %{tmp_dir: dir} do
+    {:ok, a} = Glider.open(log: true)
+    {:ok, c} = Glider.open()
+    {:ok, b} = Glider.open()
+    long_statement(a, 3_000)
+    long_statement(c, 3_000)
+    test = self()
+    n = :erlang.system_info(:dirty_io_schedulers) * 2
+
+    readers =
+      for i <- 1..n, kind <- [:metrics, :prometheus, :otlp, :sync] do
+        spawn(fn ->
+          {t, r} =
+            :timer.tc(fn ->
+              case kind do
+                :metrics -> Glider.Telemetry.metrics(a)
+                :prometheus -> Glider.Telemetry.prometheus([a, b])
+                :otlp -> Glider.Telemetry.otlp_metrics([a, b])
+                :sync -> Glider.Replication.sync(a, Path.join(dir, "remote#{i}"))
+              end
+            end)
+
+          send(test, {:reader, kind, div(t, 1000), r})
+        end)
+      end
+
+    closers = for _ <- 1..n, do: spawn(fn -> send(test, {:closed, Glider.close(c)}) end)
+
+    # the metrics reads answer at once, with what was last known
+    for _ <- 1..(3 * n) do
+      assert_receive {:reader, kind, t, r} when kind in [:metrics, :prometheus, :otlp], 2_000
+      assert t < 500, "#{kind} took #{t} ms"
+      assert r != nil
+    end
+
+    # an unrelated handle's transaction is undisturbed meanwhile
+    {t, r} = :timer.tc(fn -> Glider.transaction(b, fn -> Glider.run!(b, "CREATE (:B)") end) end)
+    assert {:ok, 1} = r
+
+    IO.puts(
+      "behind two 3 s statements, #{4 * n + n} readers and closers: another handle's transaction #{div(t, 1000)} ms"
+    )
+
+    assert t < 500_000
+
+    # and the passes and closes finish once the statements end
+    assert_receive :long_done, 10_000
+    assert_receive :long_done, 10_000
+    for _ <- 1..n, do: assert_receive({:reader, :sync, _, {:ok, _}}, 30_000)
+    for _ <- 1..n, do: assert_receive({:closed, :ok}, 10_000)
+    _ = readers ++ closers
+  end
+
+  # ------------------------------------------- a turn that is not taken
+
+  defp turn_pending(db) do
+    long_statement(db, 500)
+    test = self()
+
+    head =
+      spawn(fn ->
+        r = Glider.query(db, "MATCH (n:N) RETURN count(n)")
+        send(test, {:head, r})
+      end)
+
+    queued(head)
+    head
+  end
+
+  test "a suspended head of the line is passed over, and finds its place when it resumes" do
+    {:ok, db} = Glider.open()
+    head = turn_pending(db)
+    :erlang.suspend_process(head)
+    assert_receive :long_done, 10_000
+    {t, r} = ms(fn -> Glider.query(db, "MATCH (n:Nope) RETURN count(n)") end)
+    assert {:ok, _} = r
+    IO.puts("passed over a suspended head in #{t} ms (hold #{Glider.Turn.hold()} ms)")
+    assert t < Glider.Turn.hold() + 1_000
+    :erlang.resume_process(head)
+    assert_receive {:head, {:ok, %{rows: [[1500]]}}}, 5_000
+    assert Glider.Native.waiting(db) == 0
+  end
+
+  test "a head killed between its turn and its call: the next goes on" do
+    {:ok, db} = Glider.open()
+    long_statement(db, 500)
+
+    head =
+      spawn(fn ->
+        Glider.Turn.call(db, fn ->
+          # its turn has come: it dies before it calls
+          if Process.get(:queued), do: Process.exit(self(), :kill)
+          Process.put(:queued, true)
+          Glider.Native.query(db, "MATCH (n:Nope) RETURN count(n)", [])
+        end)
+      end)
+
+    queued(head)
+    ref = Process.monitor(head)
+    assert_receive :long_done, 10_000
+    assert_receive {:DOWN, ^ref, :process, _, :killed}, 5_000
+    {t, r} = ms(fn -> Glider.query(db, "MATCH (n:Nope) RETURN count(n)") end)
+    assert {:ok, _} = r
+    assert t < 1_000
+    assert Glider.Native.waiting(db) == 0
+  end
+
+  test "a head that stops calling (deep in other work) is passed over" do
+    {:ok, db} = Glider.open()
+    long_statement(db, 500)
+    test = self()
+
+    head =
+      spawn(fn ->
+        Glider.Turn.call(db, fn ->
+          if Process.get(:queued) do
+            # its turn has come, and it goes off to do something else
+            send(test, :went_away)
+            Process.sleep(:infinity)
+          end
+
+          Process.put(:queued, true)
+          Glider.Native.query(db, "MATCH (n:Nope) RETURN count(n)", [])
+        end)
+      end)
+
+    queued(head)
+    assert_receive :long_done, 10_000
+    assert_receive :went_away, 5_000
+    {t, r} = ms(fn -> Glider.query(db, "MATCH (n:Nope) RETURN count(n)") end)
+    assert {:ok, _} = r
+    assert t < Glider.Turn.hold() + 1_000
+    Process.exit(head, :kill)
+  end
+
+  # ------------------------------------------- a caller bounds its wait
+
+  test "a call given wait: gets the timeout error after that long, behind a running call too" do
+    {:ok, db} = Glider.open()
+    long_statement(db, 2_000)
+    {t, r} = ms(fn -> Glider.query(db, "MATCH (n:Nope) RETURN count(n)", %{}, wait: 100) end)
+    assert {:error, "timed out waiting for another process's transaction"} = r
+    assert t >= 100 and t < 1_000
+    assert Glider.Native.waiting(db) == 0
+
+    # in the wrappers too
+    {t, r} = ms(fn -> Glider.Structure.colors(db, wait: 100) end)
+    assert {:error, "timed out waiting for another process's transaction"} = r
+    assert t < 1_000
+
+    # and for a transaction, behind another's
+    assert_receive :long_done, 10_000
+    test = self()
+
+    spawn(fn ->
+      Glider.transaction(db, fn ->
+        send(test, :holding)
+        Process.sleep(2_000)
+      end)
+    end)
+
+    assert_receive :holding
+    {t, r} = ms(fn -> Glider.transaction(db, fn -> :x end, wait: 100) end)
+    assert {:error, "timed out waiting for another process's transaction"} = r
+    assert t < 1_000
+
+    assert {:error, "Glider.transaction/3 has no option :bogus"} =
+             Glider.transaction(db, fn -> :x end, bogus: 1)
   end
 end
