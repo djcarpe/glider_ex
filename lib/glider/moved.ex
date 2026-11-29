@@ -43,22 +43,15 @@ defmodule Glider.Moved do
        is read as kept rows alone. A dictionary's instances, and anything
        read with `identity:`, are worked out from the graph at each slice,
        and `Glider.Check.run/2` and paths cannot be kept: use route 2.
-    2. **Read it inside a transaction**, only on a handle that no more
-       than a few other processes use. `Glider.transaction/2` holds the
+    2. **Read it inside a transaction.** `Glider.transaction/2` holds the
        handle for the whole answer, so no other process writes until it
-       ends. Statements, the transaction's own included, run on the BEAM's
-       dirty CPU schedulers (`:erlang.system_info(:dirty_cpu_schedulers)`
-       says how many: one per core by default), and a process that calls
-       the handle while the transaction is open holds one of them while it
-       waits. Once about that many other processes are using the handle (a
-       handful on a small machine), they hold all of them, the transaction
-       cannot run its next statement, and nothing moves: each waiting call
-       fails after 60 s with "timed out waiting for another process's
-       transaction", and callers that retry keep the stall going for as
-       long as they keep coming; it has no fixed end. Do not use this route
-       on a handle that more than a few other processes use. (A known limit
-       of the handle, older than these functions, with its own fix to
-       come.)
+       ends. Every other caller of the handle waits that long, in line, in
+       the order it came (a waiting process holds no scheduler, so the
+       transaction runs as fast with a thousand of them waiting as with
+       none); a caller still waiting for it after 60 s gets "timed out
+       waiting for another process's transaction" (`config :glider_ex,
+       transaction_wait:` sets the limit). So keep such an answer short on
+       a handle many processes use.
 
 
 
@@ -85,10 +78,8 @@ defmodule Glider.Moved do
     "#{p}: the database moved after this answer's first slice (at revision #{r}): any " <>
       "committed write counts, other kept records included, so its slices would describe " <>
       "two states. To get one state: keep the answer (store:) and read the kept record; " <>
-      "or, only on a handle that no more than a few other processes use, read it inside " <>
-      "Glider.transaction/2 (once about as many other processes use the handle as there are " <>
-      "dirty CPU schedulers, it stalls for as long as they keep calling, each call timing out " <>
-      "after 60 s); " <>
+      "or read it inside Glider.transaction/2 (other users of the handle wait in line " <>
+      "until it ends); " <>
       "or accept a mixed answer with mixed: true (partial: true for a stream)"
   end
 end

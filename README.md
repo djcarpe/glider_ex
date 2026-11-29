@@ -252,21 +252,10 @@ another record being kept or dropped (not a write that changes nothing, a
 read, or a rolled-back transaction), so on a database written all the time
 an answer of several slices read from the graph will move. The ways to one
 state, in order: keep the answer (`colors(store:)`) and read the kept
-record, whose rows are one keeping however the graph moves; on a handle
-that no more than a few other processes use, read it inside
-`Glider.transaction/2`, which makes every other user of the handle wait
-until it ends; or accept a mixed answer by name (`Glider.Moved` has the
-examples). The transaction route has a cliff. Statements, the
-transaction's own included, run on the BEAM's dirty CPU schedulers
-(`:erlang.system_info(:dirty_cpu_schedulers)`, one per core by default),
-and a process calling the handle while the transaction is open holds one
-while it waits. Once about that many other processes use the handle (a
-handful on a small machine), they hold them all and nothing moves: each
-waiting call fails after 60 s with "timed out waiting for another
-process's transaction", and callers that retry keep the stall going for as
-long as they keep coming, with no fixed end. Do not use this route on a
-handle that more than a few other processes use (a known limit of the
-handle, with its own fix to come).
+record, whose rows are one keeping however the graph moves; read it inside
+`Glider.transaction/2`, which makes every other user of the handle wait in
+line until it ends (see "Concurrency"); or accept a mixed answer by name
+(`Glider.Moved` has the examples).
 
 An answer that reads a kept record and the graph together (a dictionary's
 instances, reads with `identity:`) whose record is not fresh cannot be
@@ -371,10 +360,25 @@ the endpoints of any returned relationship pulled in — so
 ## Concurrency
 
 A handle is safe to share between processes, but **calls against one handle are
-serialised** by a mutex in the NIF: the engine is single-threaded, so
-concurrent access would be a data race, not merely slow. Reads do not run in
-parallel. The test suite hammers one handle from 16 schedulers to
-prove the serialisation holds.
+serialised**: the engine is single-threaded, so concurrent access would be a
+data race, not merely slow. Reads do not run in parallel. The test suite
+hammers one handle from 16 schedulers to prove the serialisation holds.
+
+**Waiting costs nothing but the wait.** A call that finds the handle taken
+(another process's transaction open, or another call running) joins the
+handle's line and waits in `receive`: it holds no scheduler, normal or
+dirty, and uses no processor time. Waiters are served in the order they
+came, each once; while a transaction is open its owner's own calls go
+ahead of the line. So a transaction runs as fast with a thousand processes
+waiting for the handle as with none, other handles are not slowed, and the
+line costs a process blocked in `receive` per waiter. A waiter that is
+killed leaves the line; an owner that dies has its transaction rolled back
+and the next in line goes on at once. A call that has waited 60 s for
+another process's transaction returns `{:error, "timed out waiting for
+another process's transaction"}` and leaves the line
+(`config :glider_ex, transaction_wait: milliseconds` sets the limit); a call
+waiting only behind other calls (no transaction open) waits for them,
+however long. `Glider.health/2` reports how many are waiting (`waiting`).
 
 For a supervised single writer, wrap the handle in a `GenServer`. For read
 parallelism, open several handles onto separate graphs rather than sharing one.
@@ -473,6 +477,21 @@ replicated, and pays nothing for it.
 ## Upgrading
 
 Notes for code written against earlier versions of this binding:
+
+Waiting for a handle (since the derived-data branch at `d5f6bce`):
+
+- A process calling a handle while another holds a transaction, or while
+  another call runs, waits in `receive` instead of inside the native code:
+  it holds no scheduler, and callers are served in the order they came.
+  Nothing to change in calling code; a transaction no longer slows down as
+  more processes wait for its handle, and the documents no longer warn
+  against reading inside a transaction on a busy handle.
+- The 60 s limit on waiting for another process's transaction is the same,
+  with the same error, and can be set: `config :glider_ex,
+  transaction_wait: milliseconds`.
+- `Glider.Health` gains `waiting`, the number of processes in the handle's
+  line.
+
 
 From the release (`71b76d2`, before the derived-data work). `Glider.Changes`,
 `Glider.Check`, `Glider.Structure`, `Glider.Moved`, `Glider.health/2`,
