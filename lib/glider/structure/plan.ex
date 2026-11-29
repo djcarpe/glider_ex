@@ -12,18 +12,28 @@ defmodule Glider.Structure.Plan do
     * `candidates` - one map a template or chain pattern considered
       (`"kind"`, `"id"`, `"chosen"`, `"uses"`, `"nested_in"`, costs).
     * `complete`, `after` - from the end row, as in `Glider.Structure.Slice`.
-    * `kept` - with `dictionary:`, that dictionary's
-      `Glider.Structure.Dictionary` (revision, freshness) as of this call.
+    * `kept`, `revision`, `fresh` - from the end row, as in
+      `Glider.Structure.Slice`: with `dictionary:`, which keeping of it was
+      used, the revision it was made at and whether it is fresh.
     * `message` - the engine's account, for people.
   """
-  defstruct total: nil, candidates: [], complete: false, after: nil, kept: nil, message: nil
+  defstruct total: nil,
+            candidates: [],
+            complete: false,
+            after: nil,
+            kept: nil,
+            revision: nil,
+            fresh: nil,
+            message: nil
 
   @type t :: %__MODULE__{
           total: %{String.t() => Glider.prop()} | nil,
           candidates: [%{String.t() => Glider.prop()}],
           complete: boolean(),
           after: String.t() | nil,
-          kept: Glider.Structure.Dictionary.t() | nil,
+          kept: String.t() | nil,
+          revision: non_neg_integer() | nil,
+          fresh: :fresh | :stale | :unknown | nil,
           message: String.t() | nil
         }
 end

@@ -3,6 +3,9 @@ defmodule Glider.Structure.Colouring do
   A kept colouring (`Glider.Structure.stored/2`).
 
     * `name` - the name it was kept under.
+    * `kept` - which keeping this is (16 hex digits): the `kept` a read of
+      it names in its end row; another keeping under the same name has
+      another.
     * `revision` - the committed revision it was computed at (or the
       position inside the transaction that kept it, below the revision
       that transaction committed at).
@@ -15,10 +18,11 @@ defmodule Glider.Structure.Colouring do
     * `code` - the version of the code that computed it.
     * `args` - the arguments it was computed with, a map with binary keys.
   """
-  defstruct [:name, :revision, :fresh, :depth, :stable, :nodes, :colors, :code, :args]
+  defstruct [:name, :kept, :revision, :fresh, :depth, :stable, :nodes, :colors, :code, :args]
 
   @type t :: %__MODULE__{
           name: String.t(),
+          kept: String.t() | nil,
           revision: non_neg_integer() | nil,
           fresh: boolean(),
           depth: non_neg_integer() | nil,

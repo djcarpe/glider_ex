@@ -8,8 +8,11 @@ defmodule Glider.Structure.Compact do
       repeated: give a reader `Glider.Structure.dictionary_text/3` once.
     * `hash` - the hash of the dictionary it was written with.
     * `dictionary` - the dictionary's name.
-    * `revision`, `fresh` - the dictionary's revision and whether it is
-      fresh, as the engine says in the same transaction as the text.
+    * `kept` - which keeping of the dictionary was used (16 hex digits, the
+      `kept` of `Glider.Structure.Dictionary`).
+    * `revision`, `fresh` - the revision the dictionary was made at and
+      whether it is fresh (`:fresh`, `:stale`), from the same statement as
+      the text.
     * `bytes`, `tokens` - the size of the text.
     * `plain_bytes`, `plain_tokens` - the size of the same nodes written
       plainly; `saving_bytes`, `saving_tokens` the difference.
@@ -18,6 +21,7 @@ defmodule Glider.Structure.Compact do
     :text,
     :hash,
     :dictionary,
+    :kept,
     :revision,
     :fresh,
     :bytes,
@@ -32,8 +36,9 @@ defmodule Glider.Structure.Compact do
           text: String.t(),
           hash: String.t(),
           dictionary: String.t(),
+          kept: String.t(),
           revision: non_neg_integer(),
-          fresh: boolean(),
+          fresh: :fresh | :stale | :unknown,
           bytes: non_neg_integer(),
           tokens: non_neg_integer(),
           plain_bytes: non_neg_integer(),

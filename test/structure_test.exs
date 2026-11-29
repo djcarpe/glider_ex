@@ -66,8 +66,11 @@ defmodule Glider.StructureTest do
 
       assert n == length(all) and is_integer(kept.revision) and is_map(kept.args)
 
-      assert {:ok, %Slice{rows: whole, complete: true, kept: %Colouring{fresh: true}}} =
+      assert {:ok, %Slice{rows: whole, complete: true, fresh: :fresh, kept: k, revision: r}} =
                Structure.read(db, "designs")
+
+      # which keeping, from the same statement as the rows
+      assert k == kept.kept and r == kept.revision
 
       assert whole == all
 
@@ -85,25 +88,24 @@ defmodule Glider.StructureTest do
         |> Enum.concat()
 
       assert sliced == whole
-      assert db |> Structure.stream({:read, "designs"}, limit: 5) |> Enum.to_list() == whole
-      assert db |> Structure.stream(:colors, depth: :stable, limit: 4) |> Enum.to_list() == all
+      assert db |> Structure.stream({:read, "designs"}, limit: 5) |> rows() == whole
+      assert db |> Structure.stream(:colors, depth: :stable, limit: 4) |> rows() == all
 
       # a write makes it stale; require refuses it with a distinct error
       Glider.run!(db, "CREATE (:Elsewhere)")
       assert {:ok, [%Colouring{fresh: false}]} = Structure.stored(db)
 
-      assert {:ok, %Slice{rows: ^whole, kept: %Colouring{fresh: false}}} =
-               Structure.read(db, "designs")
+      assert {:ok, %Slice{rows: ^whole, fresh: :stale, kept: ^k}} = Structure.read(db, "designs")
 
-      assert {:error, %Stale{kind: :colouring, name: "designs"}} =
+      assert {:error, %Stale{kept: ^k, revision: ^r, fresh: :stale}} =
                Structure.read(db, "designs", fresh: :require)
 
       assert {:error, %Stale{}} =
                Structure.classes(db, by: :colors, colors: "designs", fresh: :require)
 
-      assert_raise Stale, fn ->
-        db |> Structure.stream({:read, "designs"}, fresh: :require) |> Enum.to_list()
-      end
+      # a stream ends with it as data, never a raise
+      assert [%Stale{kept: ^k}] =
+               db |> Structure.stream({:read, "designs"}, fresh: :require) |> Enum.to_list()
 
       assert :ok = Structure.drop(db, "designs")
       assert {:ok, []} = Structure.stored(db)
@@ -115,9 +117,9 @@ defmodule Glider.StructureTest do
       {:ok, _} = Structure.colors(db, depth: 1, store: "b")
       # keeping another, and an index, leave it fresh
       Glider.run!(db, "CREATE INDEX ON :Station(code)")
-      assert {:ok, %Slice{kept: %Colouring{fresh: true}}} = Structure.read(db, "a")
+      assert {:ok, %Slice{fresh: :fresh}} = Structure.read(db, "a")
       Glider.run!(db, "MATCH (s:Station {code: 'ST01'}) SET s.note = 'x'")
-      assert {:ok, %Slice{kept: %Colouring{fresh: false}}} = Structure.read(db, "a")
+      assert {:ok, %Slice{fresh: :stale}} = Structure.read(db, "a")
     end
 
     test "classes by neighbours and by colours" do
@@ -157,9 +159,10 @@ defmodule Glider.StructureTest do
 
       assert %{"template" => id, "instances" => 6, "nodes" => 7, "root" => "Station"} = t
 
-      assert db
-             |> Structure.stream(:templates, types: @types, labels: ["Station"])
-             |> Enum.take(1) == [t]
+      assert [%Slice{rows: [^t | _]}] =
+               db
+               |> Structure.stream(:templates, types: @types, labels: ["Station"])
+               |> Enum.take(1)
 
       {:ok, %Slice{rows: instances}} =
         Structure.templates(db, types: @types, labels: ["Station"], instances: id)
@@ -167,7 +170,10 @@ defmodule Glider.StructureTest do
       assert length(instances) == 6
 
       {root, ids} = station(db, "ST03")
-      {:ok, rows} = Structure.expand(db, id, root: root, types: @types, labels: ["Station"])
+
+      {:ok, %Slice{rows: rows, complete: true}} =
+        Structure.expand(db, id, root: root, types: @types, labels: ["Station"])
+
       nodes = for %{"kind" => "node"} = r <- rows, do: r
       assert Enum.sort(Enum.map(nodes, & &1["id"])) == ids
 
@@ -212,14 +218,17 @@ defmodule Glider.StructureTest do
 
       {_root, ids} = station(db, "ST04")
 
-      assert {:ok, %Compact{text: text, hash: ^hash, fresh: true, dictionary: "plant"} = c} =
+      assert {:ok, %Compact{text: text, hash: ^hash, fresh: :fresh, dictionary: "plant"} = c} =
                Structure.compact(db, ids, "plant")
+
+      # which keeping it used, from the statement that wrote the text
+      assert c.kept == d.kept and is_binary(c.kept)
 
       assert text =~ ~r/\A# glider-compact\/1 dictionary #{hash}\n/
       assert c.bytes == byte_size(text) and c.revision == d.revision
       assert c.saving_bytes == c.plain_bytes - c.bytes and c.saving_bytes > 0
 
-      {:ok, %Plan{total: %{"text" => plain}, kept: %Dictionary{name: "plant"}}} =
+      {:ok, %Plan{total: %{"text" => plain}, kept: kept, fresh: :fresh}} =
         Structure.plan(db, dictionary: "plant", nodes: ids, text: :plain)
 
       assert byte_size(plain) == c.plain_bytes
@@ -227,9 +236,12 @@ defmodule Glider.StructureTest do
       # the same nodes: every node of the selection, once, in both forms
       assert written(plain) == ids
       assert written(text) == ids
+      assert kept == d.kept
 
       # the dictionary's own text, given to a reader once
-      assert {:ok, dict} = Structure.dictionary_text(db, "plant")
+      assert {:ok, %{text: dict, kept: ^kept, fresh: :fresh}} =
+               Structure.dictionary_text(db, "plant")
+
       assert byte_size(dict) == d.bytes
       assert dict =~ ~r/^T1 #[0-9a-f]{16}$/m
     end
@@ -242,12 +254,16 @@ defmodule Glider.StructureTest do
 
       Glider.run!(db, "MATCH (s:Station {code: 'ST05'}) SET s.name = 'Rebuilt'")
 
-      assert {:error, %Stale{kind: :dictionary, name: "plant"}} =
+      {:ok, [%Dictionary{kept: kept}]} = Structure.dictionaries(db)
+
+      assert {:error, %Stale{kept: ^kept, fresh: :stale}} =
                Structure.compact(db, ids, "plant", fresh: :require)
 
       assert {:error, %Stale{}} = Structure.dictionary_text(db, "plant", fresh: :require)
 
-      assert {:ok, %Compact{fresh: false, text: text}} = Structure.compact(db, ids, "plant")
+      assert {:ok, %Compact{fresh: :stale, kept: ^kept, text: text}} =
+               Structure.compact(db, ids, "plant")
+
       assert text != before and text =~ "Rebuilt"
       assert written(text) == ids
     end
@@ -283,10 +299,15 @@ defmodule Glider.StructureTest do
 
     assert {:error, "nodes: must be" <> _} = Structure.compact(db, [-1], "p")
     assert {:error, "limit: must be" <> _} = Structure.templates(db, limit: 0)
-    assert_raise ArgumentError, fn -> Structure.stream(db, :colors, after: "x") end
-    # accepted and passed on; the engine this was built on does not yet
-    # count steps in structure's procedures, so nothing here stops them
-    assert {:ok, %Slice{}} = Structure.templates(db, types: @types, max_steps: 1)
+    # streams check their options when made
+    assert_raise ArgumentError, fn -> Structure.stream(db, :colors, bogus: 1) end
+    assert_raise ArgumentError, fn -> Structure.stream(db, :colors, store: "x") end
+    assert_raise ArgumentError, fn -> Structure.stream(db, {:read, "x"}, limit: 0) end
+    # a budget stop is the error of a stopped statement, never an answer
+    assert {:error, "statement stopped: " <> _} =
+             Structure.templates(db, types: @types, max_steps: 1)
+
+    assert {:error, "statement stopped: " <> _} = Structure.colors(db, max_steps: 1)
     assert_raise ArgumentError, fn -> Structure.templates(db, types: @types, max_steps: -1) end
 
     assert {:ok, %Slice{}} =
@@ -295,6 +316,13 @@ defmodule Glider.StructureTest do
     {:ok, bare} = Glider.open()
     assert {:error, reason} = Structure.colors(bare)
     assert reason =~ "CREATE EXTENSION structure"
+  end
+
+  defp rows(stream) do
+    slices = Enum.to_list(stream)
+    assert Enum.all?(slices, &match?(%Slice{}, &1))
+    assert List.last(slices).complete
+    Enum.flat_map(slices, & &1.rows)
   end
 
   # The node ids a glider-compact/1 text writes: a card's handle (`n12:`)

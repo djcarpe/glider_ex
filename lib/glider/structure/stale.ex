@@ -1,26 +1,32 @@
 defmodule Glider.Structure.Stale do
   @moduledoc """
   A kept colouring or dictionary was asked for with `fresh: :require` and
-  the database has changed since it was made, so nothing was answered from
-  it. Compute it again (`store:`), or ask with `fresh: :report`.
+  is not known to be fresh, so the engine did not answer from it (the
+  reason `stale` in its end row). Compute it again (`store:`), or ask with
+  `fresh: :report`.
 
-  Returned as `{:error, %Glider.Structure.Stale{}}`, raised by streams.
+  Data, not a failure: returned as `{:error, %Glider.Structure.Stale{}}`,
+  and the last element of a `Glider.Structure.stream/3`; never raised by
+  this library, and inside a transaction it leaves the transaction as it
+  was.
 
-    * `kind` - `:colouring` or `:dictionary`.
-    * `name` - its name.
+    * `kept` - which keeping of the record.
     * `revision` - the revision it was made at.
+    * `fresh` - how it stands (`:stale` or `:unknown`).
+    * `message` - the engine's account, for people.
   """
-  defexception [:kind, :name, :revision]
+  defexception [:kept, :revision, :fresh, :message]
 
   @type t :: %__MODULE__{
-          kind: :colouring | :dictionary,
-          name: String.t(),
-          revision: non_neg_integer() | nil
+          kept: String.t() | nil,
+          revision: non_neg_integer() | nil,
+          fresh: :stale | :unknown | nil,
+          message: String.t() | nil
         }
 
   @impl true
-  def message(%__MODULE__{kind: kind, name: name, revision: rev}) do
-    "the #{kind} kept as #{inspect(name)} was made at revision #{rev} and the database " <>
-      "has changed since; it was asked for with fresh: :require"
+  def message(%__MODULE__{kept: kept, revision: rev, message: text}) do
+    "the kept record #{kept} (revision #{rev}) is not fresh and fresh: :require was asked" <>
+      if(text, do: ": " <> text, else: "")
   end
 end

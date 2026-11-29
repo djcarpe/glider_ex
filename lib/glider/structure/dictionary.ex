@@ -4,6 +4,9 @@ defmodule Glider.Structure.Dictionary do
   (`Glider.Structure.dictionaries/2`).
 
     * `name` - the name it was kept under.
+    * `kept` - which keeping this is (16 hex digits): the `kept` a read of
+      it names in its end row; another keeping under the same name has
+      another.
     * `revision` - the committed revision it was made at (as for a
       `Glider.Structure.Colouring`).
     * `fresh` - whether the database is unchanged since in what counts (as
@@ -19,6 +22,7 @@ defmodule Glider.Structure.Dictionary do
   """
   defstruct [
     :name,
+    :kept,
     :revision,
     :fresh,
     :hash,
@@ -33,6 +37,7 @@ defmodule Glider.Structure.Dictionary do
 
   @type t :: %__MODULE__{
           name: String.t(),
+          kept: String.t() | nil,
           revision: non_neg_integer() | nil,
           fresh: boolean(),
           hash: String.t() | nil,
