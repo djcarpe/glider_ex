@@ -1,6 +1,8 @@
 defmodule Glider.StructureTest do
   use ExUnit.Case, async: true
 
+  defp ok!({:ok, answer}), do: answer
+
   alias Glider.Structure
   alias Glider.Structure.{Colouring, Compact, Dictionary, Plan, Slice, Stale}
 
@@ -88,8 +90,8 @@ defmodule Glider.StructureTest do
         |> Enum.concat()
 
       assert sliced == whole
-      assert db |> Structure.stream({:read, "designs"}, limit: 5) |> rows() == whole
-      assert db |> Structure.stream(:colors, depth: :stable, limit: 4) |> rows() == all
+      assert db |> Structure.stream({:read, "designs"}, limit: 5) |> ok!() |> rows() == whole
+      assert db |> Structure.stream(:colors, depth: :stable, limit: 4) |> ok!() |> rows() == all
 
       # a write makes it stale; require refuses it with a distinct error
       Glider.run!(db, "CREATE (:Elsewhere)")
@@ -103,18 +105,17 @@ defmodule Glider.StructureTest do
       assert {:error, %Stale{}} =
                Structure.classes(db, by: :colors, colors: "designs", fresh: :require)
 
-      # a stream ends with it as data, never a raise
-      e =
-        assert_raise Stale, fn ->
-          db |> Structure.stream({:read, "designs"}, fresh: :require) |> Enum.to_list()
-        end
+      # a stream call refuses it before any row, and otherwise says it is stale
+      assert {:error, %Stale{kept: ^k}} =
+               Structure.stream(db, {:read, "designs"}, fresh: :require)
 
-      assert e.kept == k
+      assert {:error, %Stale{}} =
+               Structure.stream(db, {:read, "designs"}, fresh: :require, partial: true)
 
-      assert [%Stale{kept: ^k}] =
-               db
-               |> Structure.stream({:read, "designs"}, fresh: :require, partial: true)
-               |> Enum.to_list()
+      assert {:ok, %Glider.Answer{kept: ^k, revision: ^r, fresh: :stale} = answer} =
+               Structure.stream(db, {:read, "designs"}, limit: 5)
+
+      assert Enum.to_list(answer) == whole
 
       assert :ok = Structure.drop(db, "designs")
       assert {:ok, []} = Structure.stored(db)
@@ -171,6 +172,7 @@ defmodule Glider.StructureTest do
       assert [^t] =
                db
                |> Structure.stream(:templates, types: @types, labels: ["Station"])
+               |> ok!()
                |> Enum.take(1)
 
       {:ok, %Slice{rows: instances}} =
@@ -309,9 +311,14 @@ defmodule Glider.StructureTest do
     assert {:error, "nodes: must be" <> _} = Structure.compact(db, [-1], "p")
     assert {:error, "limit: must be" <> _} = Structure.templates(db, limit: 0)
     # streams check their options when made
-    assert_raise ArgumentError, fn -> Structure.stream(db, :colors, bogus: 1) end
-    assert_raise ArgumentError, fn -> Structure.stream(db, :colors, store: "x") end
-    assert_raise ArgumentError, fn -> Structure.stream(db, {:read, "x"}, limit: 0) end
+    assert {:error, "Glider.Structure.colors/2 has no option :bogus"} =
+             Structure.stream(db, :colors, bogus: 1)
+
+    assert {:error, "Glider.Structure.stream/3 takes no :store or :write"} =
+             Structure.stream(db, :colors, store: "x")
+
+    assert {:error, "limit: must be" <> _} = Structure.stream(db, {:read, "x"}, limit: 0)
+    assert {:error, "Glider.Structure.stream/3 cannot stream :plan"} = Structure.stream(db, :plan)
     # a budget stop is the error of a stopped statement, never an answer
     assert {:error, "statement stopped: " <> _} =
              Structure.templates(db, types: @types, max_steps: 1)

@@ -3,6 +3,8 @@ defmodule Glider.ReviewX2Test do
   # turned to assert the fixed behaviour.
   use ExUnit.Case, async: false
 
+  defp ok!({:ok, answer}), do: answer
+
   alias Glider.Structure
   alias Glider.Structure.{Compact, Replaced, Slice}
 
@@ -106,7 +108,7 @@ defmodule Glider.ReviewX2Test do
 
     for {how, f} <- consume do
       {:ok, _} = Structure.colors(db, depth: 1, store: "c")
-      stream = db |> Structure.stream({:read, "c"}, limit: 5) |> interrupted(5, rekeep)
+      stream = db |> Structure.stream({:read, "c"}, limit: 5) |> ok!() |> interrupted(5, rekeep)
       assert_raise Replaced, fn -> f.(stream) end
       _ = how
     end
@@ -117,6 +119,7 @@ defmodule Glider.ReviewX2Test do
     elements =
       db
       |> Structure.stream({:read, "c"}, limit: 5, partial: true)
+      |> ok!()
       |> interrupted(1, rekeep)
       |> Enum.to_list()
 
@@ -134,11 +137,11 @@ defmodule Glider.ReviewX2Test do
     late = fn -> Glider.run!(db, "CREATE (:Late)") end
 
     # one state: the whole answer
-    assert length(Enum.to_list(Structure.stream(db, :colors, limit: 5))) == 20
+    assert length(Enum.to_list(ok!(Structure.stream(db, :colors, limit: 5)))) == 20
 
     # the review's N3: flattening a stream that moved
     for f <- [&Enum.to_list/1, fn s -> for r <- s, do: r end, &Enum.count/1] do
-      stream = db |> Structure.stream(:colors, limit: 5) |> interrupted(5, late)
+      stream = db |> Structure.stream(:colors, limit: 5) |> ok!() |> interrupted(5, late)
       assert_raise Glider.Moved, fn -> f.(stream) end
     end
 
@@ -156,6 +159,7 @@ defmodule Glider.ReviewX2Test do
     slices =
       db
       |> Structure.stream(:colors, limit: 5, partial: true)
+      |> ok!()
       |> interrupted(0, late)
       |> Enum.to_list()
 
@@ -177,6 +181,7 @@ defmodule Glider.ReviewX2Test do
     stream =
       db
       |> Glider.Check.stream(limit: 3)
+      |> ok!()
       |> interrupted(1, fn -> Glider.run!(db, "CREATE (:L)") end)
 
     assert_raise Glider.Moved, fn -> Enum.flat_map(stream, & &1.findings) end
@@ -223,7 +228,10 @@ defmodule Glider.ReviewX2Test do
       for i <- 1..7, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
 
       stream =
-        db |> Glider.Changes.stream(from, kinds: [:node], limit: 2) |> interrupted(2, release)
+        db
+        |> Glider.Changes.stream(from, kinds: [:node], limit: 2)
+        |> ok!()
+        |> interrupted(2, release)
 
       assert_raise Glider.Changes.Unanswerable, fn -> f.(stream) end
       _ = how
@@ -258,6 +266,7 @@ defmodule Glider.ReviewX2Test do
     all =
       db
       |> Structure.stream({:expand, t["template"]}, root: roots, types: ["HAS"])
+      |> ok!()
       |> Enum.to_list()
 
     assert length(all) == 25_000
@@ -271,22 +280,21 @@ defmodule Glider.ReviewX2Test do
     :ok = Structure.install(db)
     for i <- 1..200, do: Glider.run!(db, "CREATE (:A {i: $i})", i: i)
     {:ok, _} = Structure.colors(db, store: "c")
-    whole = db |> Structure.stream({:read, "c"}, limit: 50) |> Enum.to_list()
+    whole = db |> Structure.stream({:read, "c"}, limit: 50) |> ok!() |> Enum.to_list()
 
     {:ok, first} = Structure.read(db, "c", limit: 50)
 
     assert {:error, "statement stopped: " <> _} =
              Structure.read(db, "c", limit: 50, after: first.after, max_steps: 3)
 
-    assert_raise Glider.Error, ~r/statement stopped/, fn ->
-      db
-      |> Structure.stream({:read, "c"}, limit: 50, after: first.after, max_steps: 3)
-      |> Enum.to_list()
-    end
+    # a stream call stopped at its first slice says so as the call's error
+    assert {:error, "statement stopped: " <> _} =
+             Structure.stream(db, {:read, "c"}, limit: 50, after: first.after, max_steps: 3)
 
     rest =
       db
       |> Structure.stream({:read, "c"}, limit: 50, after: first.after)
+      |> ok!()
       |> Enum.to_list()
 
     assert first.rows ++ rest == whole

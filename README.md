@@ -184,16 +184,20 @@ end
 
 # large answers, a slice at a time, with the handle free in between: the
 # whole answer, or an exception you cannot miss
-try do
-  db |> Glider.Changes.stream(kept_revision) |> Stream.chunk_every(100) |> Enum.each(&reembed/1)
-rescue
-  Glider.Changes.Unanswerable -> rebuild_all()
+with {:ok, %Glider.Answer{watermark: next_time} = answer} <- Glider.Changes.stream(db, kept_revision) do
+  try do
+    answer |> Stream.chunk_every(100) |> Enum.each(&reembed/1)
+    keep(next_time)
+  rescue
+    Glider.Changes.Unanswerable -> rebuild_all()
+  end
 end
 
 # is it whole? edges, adjacency, membership, counters, indexes, derived data
 :ok = Glider.Check.install(db)
 {:ok, %Glider.Check.Report{findings: []}} = Glider.Check.run(db)
-db |> Glider.Check.stream(limit: 100_000) |> Stream.flat_map(& &1.findings) |> Enum.to_list()
+{:ok, run} = Glider.Check.stream(db, limit: 100_000)
+run |> Stream.flat_map(& &1.findings) |> Enum.to_list()
 
 # which nodes are the same shape? describe a selection shortly and exactly
 :ok = Glider.Structure.install(db)
@@ -218,18 +222,23 @@ and an end row that breaks the engine's contract is an error that says how.
 A cursor is opaque: pass it back exactly as given, with the same other
 options, to the same database.
 
-The streams (`Glider.Changes.stream/3` of changes, `Glider.Check.stream/2`
-of reports, `Glider.Structure.stream/3` of rows) follow the cursor and end
-after the slice that says it is complete. However they are consumed (a
-comprehension with a pattern, `Enum.flat_map/2`, `Enum.reduce/3`,
-`Stream.take_while/2`), they give the whole answer about one keeping and
-one state, or raise: `Glider.Changes.Unanswerable` (the journal),
-`Glider.Structure.Replaced` (a kept record kept again or dropped between
-two slices), `Glider.Structure.Stale` (`fresh: :require` on a stale kept
-record), `Glider.Structure.KeepAgain` (a colouring kept by an older
-build), `Glider.Moved` (an answer computed in the call whose database
-moved between slices), or `Glider.Error` (a failure such as a budget
-stop). The structs are exceptions carrying the engine's facts.
+The stream calls (`Glider.Changes.stream/3`, `Glider.Check.stream/2`,
+`Glider.Structure.stream/3`) fetch the first slice and return
+`{:ok, %Glider.Answer{}}`: the facts of the answer (which keeping of a kept
+record it reads, its revision and whether it was fresh, or the journal's
+watermark), handed to the caller before any row, and an enumerable of the
+answer (changes, reports, rows) read lazily from then on. A first slice
+that cannot be had is the call's `{:error, reason}`. However the answer is
+consumed (a comprehension with a pattern, `Enum.flat_map/2`,
+`Enum.reduce/3`, `Stream.take_while/2`), it gives the whole answer about
+the state its facts describe, or raises: `Glider.Changes.Unanswerable`
+(the journal), `Glider.Structure.Replaced` (a kept record kept again or
+dropped between two slices), `Glider.Structure.Stale` (`fresh: :require`
+on a record that went stale), `Glider.Moved` (an answer read from the
+graph whose database moved between slices), or `Glider.Error` (a failure
+such as a budget stop). The structs are exceptions carrying the engine's
+facts. `Glider.Structure`'s moduledoc has the table of which call reads a
+kept record, the graph now, or both.
 
 A partial or mixed answer is given only when asked for by name:
 `partial: true` on a stream yields the slices themselves (with `after`,
@@ -237,6 +246,16 @@ A partial or mixed answer is given only when asked for by name:
 `mixed: true` on a call continued with `after:` accepts a slice of a
 database that moved since the first. To carry on after a failure, start a
 `partial: true` stream with `after:` set to the last slice's `after`.
+
+What counts as moved is any committed write to the database, including
+another record being kept or dropped (not a write that changes nothing, a
+read, or a rolled-back transaction), so on a database written all the time
+an answer of several slices read from the graph will move. The ways to one
+state, in order: keep the answer (`colors(store:)`) and read the kept
+record, whose rows are one keeping however the graph moves; read it inside
+`Glider.transaction/2`, which makes every other user of the handle wait
+until it ends; or accept a mixed answer by name (`Glider.Moved` has the
+examples).
 
 The journal never answers "nothing changed" when it cannot answer: asked
 about a revision it no longer (or never) covers, `since/3` returns
@@ -494,11 +513,19 @@ already written against it:
 - New refusals as data: `{:error, %Glider.Structure.Replaced{}}` (kept
   again or dropped between slices) and `{:error, %Glider.Structure.KeepAgain{}}`.
 - Streams (`Glider.Changes.stream/3`, `Glider.Check.stream/2`,
-  `Glider.Structure.stream/3`) yield what they did (changes, reports,
-  rows) and raise the struct when the engine cannot go on, now also
-  `Replaced`, `KeepAgain` and `Glider.Moved`; they take `after:`, and
-  `partial: true` yields the slices with the cut-off as the last element
-  instead. `Structure.stream/3` refuses `store:`, `write:` and `mixed:`.
+  `Glider.Structure.stream/3`) returned an enumerable; they now fetch the
+  first slice and return `{:ok, %Glider.Answer{}}` (the answer's facts and
+  an enumerable of what they yielded before: changes, reports, rows) or
+  `{:error, reason}` for a first slice that cannot be had (an unknown
+  option too, which raised `ArgumentError`). A later slice that cannot be
+  had raises the struct, now also `Replaced`, `KeepAgain` and
+  `Glider.Moved`. They take `after:`, and `partial: true` yields the
+  slices with the cut-off as the last element instead.
+  `Structure.stream/3` refuses `store:`, `write:` and `mixed:`.
+- `templates/2`, `expand/3` and `plan/2` given `dictionary:`, and `read/3`
+  or `classes/2` given `identity:`, read the graph as well as the kept
+  record: continued after the database moved while the record is not
+  fresh, they are `{:error, %Glider.Moved{}}` unless `mixed: true`.
 - `Glider.Changes.release/3` returns `%{released:, more:, oldest:}` from
   the engine's row (`oldest` is new; `more` was guessed from counts).
 - `Glider.Check.Report` gains `revision` and `fresh`.

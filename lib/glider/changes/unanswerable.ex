@@ -7,8 +7,9 @@ defmodule Glider.Changes.Unanswerable do
   where there is one).
 
   `Glider.Changes.since/3` returns it as `{:error, %Glider.Changes.Unanswerable{}}`;
-  `Glider.Changes.stream/3` raises it, from whichever slice finds it (or,
-  with `partial: true`, gives it as its last element).
+  `Glider.Changes.stream/3` returns it the same way when the first slice
+  meets it, and its answer raises it from any later slice (or, with
+  `partial: true`, gives it as its last element).
 
   The engine says it as data (the end row's `answered: false`), and it is
   not a failure of the statement: inside a transaction it leaves the

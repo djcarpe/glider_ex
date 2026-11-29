@@ -1,6 +1,8 @@
 defmodule Glider.CheckTest do
   use ExUnit.Case, async: true
 
+  defp ok!({:ok, answer}), do: answer
+
   alias Glider.Check
   alias Glider.Check.{Finding, Report, Summary}
 
@@ -66,7 +68,7 @@ defmodule Glider.CheckTest do
 
     assert %Summary{check: "endpoints", status: :done, records: 3, problems: 1} = endpoints
     # and the same finding, sliced
-    assert [^finding] = db |> Check.stream(limit: 1) |> Enum.flat_map(& &1.findings)
+    assert [^finding] = db |> Check.stream(limit: 1) |> ok!() |> Enum.flat_map(& &1.findings)
   end
 
   test "data checks need naming, take their arguments, and report candidates" do
@@ -111,7 +113,7 @@ defmodule Glider.CheckTest do
     {:ok, whole} = Check.run(db, opts)
     assert whole.after == nil and whole.complete
 
-    reports = db |> Check.stream([limit: 3] ++ opts) |> Enum.to_list()
+    reports = db |> Check.stream([limit: 3] ++ opts) |> ok!() |> Enum.to_list()
     assert length(reports) > 3
     assert Enum.all?(Enum.drop(reports, -1), &(is_binary(&1.after) and not &1.complete))
     assert List.last(reports).after == nil
@@ -137,17 +139,18 @@ defmodule Glider.CheckTest do
 
   test "the stream is lazy and frees the handle between slices" do
     db = sound()
-    stream = Check.stream(db, limit: 2)
+    {:ok, %Glider.Answer{revision: rev, fresh: :fresh} = stream} = Check.stream(db, limit: 2)
+    assert is_integer(rev)
     [first] = Enum.take(stream, 1)
     assert is_binary(first.after)
     # the handle is usable between slices
     assert {:ok, _} = Glider.revision(db)
     # a stream can be started from a cursor a report gave
-    rest = db |> Check.stream(limit: 2, after: first.after) |> Enum.to_list()
-    whole = db |> Check.stream(limit: 2) |> Enum.to_list()
+    rest = db |> Check.stream(limit: 2, after: first.after) |> ok!() |> Enum.to_list()
+    whole = db |> Check.stream(limit: 2) |> ok!() |> Enum.to_list()
     assert Enum.flat_map([first | rest], & &1.summaries) == Enum.flat_map(whole, & &1.summaries)
     assert List.last(whole).complete and List.last(whole).fresh == :fresh
-    assert_raise ArgumentError, fn -> Check.stream(db, bogus: 1) end
+    assert {:error, "Glider.Check.stream/2 has no option :bogus"} = Check.stream(db, bogus: 1)
   end
 
   test "options are allow-listed and the extension must be installed" do
@@ -157,6 +160,7 @@ defmodule Glider.CheckTest do
     :ok = Check.install(db)
     assert {:error, "Glider.Check.run/2 has no option :bogus"} = Check.run(db, bogus: true)
     assert {:ok, %Report{}} = Check.run(db, max_millis: 10_000, max_steps: 1_000_000)
-    assert_raise Glider.Error, fn -> Enum.to_list(Check.stream(db, checks: [:nonsense])) end
+    assert {:error, reason} = Check.stream(db, checks: [:nonsense])
+    assert reason =~ "no check 'nonsense'"
   end
 end

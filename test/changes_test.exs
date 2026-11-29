@@ -1,6 +1,8 @@
 defmodule Glider.ChangesTest do
   use ExUnit.Case, async: true
 
+  defp ok!({:ok, answer}), do: answer
+
   alias Glider.Changes
   alias Glider.Changes.{Change, Slice, Status, Unanswerable}
 
@@ -149,17 +151,18 @@ defmodule Glider.ChangesTest do
       for i <- 1..5, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
       {:ok, %Slice{changes: whole}} = Changes.since(db, rev)
 
-      stream = Changes.stream(db, rev, limit: 2)
-      # nothing runs until it is consumed: a write now is still seen
-      Glider.run!(db, "CREATE (:Late)")
+      # the call fetches the first slice and hands back the watermark
+      {:ok, %Glider.Answer{watermark: w, revision: ^rev} = stream} =
+        Changes.stream(db, rev, limit: 2)
+
+      assert is_integer(w)
       all = Enum.to_list(stream)
       assert Enum.all?(all, &match?(%Change{}, &1))
-      assert Enum.take(all, 5) == whole
-      assert length(all) == 6
+      assert all == whole
       assert Enum.take(stream, 1) == [hd(whole)]
 
       # partial: true gives the slices themselves
-      slices = db |> Changes.stream(rev, limit: 2, partial: true) |> Enum.to_list()
+      slices = db |> Changes.stream(rev, limit: 2, partial: true) |> ok!() |> Enum.to_list()
       assert Enum.all?(slices, &match?(%Slice{}, &1)) and List.last(slices).complete
       assert Enum.flat_map(slices, & &1.changes) == all
     end
@@ -190,14 +193,10 @@ defmodule Glider.ChangesTest do
 
     test "the stream raises the same struct, never an empty stream; partial: true gives it as data" do
       db = journaled()
-      stream = Changes.stream(db, 0)
-      e = assert_raise Unanswerable, fn -> Enum.to_list(stream) end
-      assert e.reason == :installed and is_integer(e.oldest)
-      assert_raise Unanswerable, fn -> Enum.count(stream) end
-      assert_raise Unanswerable, fn -> Enum.take(stream, 1) end
-
-      assert [%Unanswerable{reason: :installed}] =
-               db |> Changes.stream(0, partial: true) |> Enum.to_list()
+      # at the first slice: the call's own error, before any change
+      assert {:error, %Unanswerable{reason: :installed, oldest: oldest}} = Changes.stream(db, 0)
+      assert is_integer(oldest)
+      assert {:error, %Unanswerable{}} = Changes.stream(db, 0, partial: true)
     end
 
     test "after release: the floor rises and says why" do
@@ -244,7 +243,7 @@ defmodule Glider.ChangesTest do
       {:ok, db} = Glider.open()
       assert {:error, reason} = Changes.since(db, 0)
       assert is_binary(reason) and reason =~ "CREATE EXTENSION changes"
-      assert_raise Glider.Error, fn -> Enum.to_list(Changes.stream(db, 0)) end
+      assert {:error, "extension 'changes' is not installed" <> _} = Changes.stream(db, 0)
     end
   end
 
@@ -300,8 +299,11 @@ defmodule Glider.ChangesTest do
                Changes.install(db, entries: 64)
 
       assert {:error, "Glider.Changes.status/2 has no option :x"} = Changes.status(db, x: 1)
-      assert_raise ArgumentError, fn -> Changes.stream(db, 0, bogus: 1) end
-      assert_raise ArgumentError, fn -> Changes.stream(db, 0, limit: 0) end
+
+      assert {:error, "Glider.Changes.stream/3 has no option :bogus"} =
+               Changes.stream(db, 0, bogus: 1)
+
+      assert {:error, "limit: must be" <> _} = Changes.stream(db, 0, limit: 0)
     end
   end
 end

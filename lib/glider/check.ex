@@ -134,48 +134,51 @@ defmodule Glider.Check do
   end
 
   @doc """
-  The checks as a stream of `Glider.Check.Report`s, one a slice of
-  `:limit` records (default 10,000), fetched only as the stream is consumed.
-  The handle is free between slices. Takes the options of `run/2`;
-  `:after` starts from a cursor a report gave.
+  The checks, the whole run, read a slice of `:limit` records (default
+  10,000) at a time. The call fetches the first slice and returns
+  `{:ok, %Glider.Answer{revision: rev, fresh: :fresh}}`: an enumerable of
+  `Glider.Check.Report`s about the state at `revision`, read lazily from
+  then on; the handle is free between slices. Takes the options of
+  `run/2`; `:after` starts from a cursor a report gave.
 
-  Consumed in any way, it gives the reports of one whole run about one
-  state, or raises: `Glider.Moved` if the database moved after the first
-  slice (the run would describe two states), `Glider.Error` on a failure
-  (a budget stop). With `partial: true` it gives every report whatever the
-  database does, each saying `fresh: :stale` once it moved, and a stream
-  stopped by a failure can be carried on with `after:` set to the last
-  report's `after`.
+  Consumed in any way, the answer gives the reports of one whole run about
+  that one state, or raises: `Glider.Moved` if the database moved after
+  the first slice (any committed write; see `Glider.Moved` for the ways to
+  an answer on a busy database: here, run it inside `Glider.transaction/2`),
+  `Glider.Error` on a failure (a budget stop). With `partial: true` it
+  gives every report whatever the database does, each saying
+  `fresh: :stale` once it moved, and a run stopped by a failure can be
+  carried on with `after:` set to the last report's `after`.
 
-      faults =
-        db
-        |> Glider.Check.stream(limit: 50_000)
-        |> Stream.flat_map(& &1.findings)
-        |> Enum.filter(&(&1.severity == :fault))
+      {:ok, answer} = Glider.Check.stream(db, limit: 50_000)
+      faults = answer |> Stream.flat_map(& &1.findings) |> Enum.filter(&(&1.severity == :fault))
   """
-  @spec stream(Glider.db(), keyword()) :: Enumerable.t()
+  @spec stream(Glider.db(), keyword()) :: {:ok, Glider.Answer.t()} | {:error, term()}
   def stream(db, opts \\ []) do
     {partial, opts} = Keyword.pop(opts, :partial, false)
 
-    case Procedure.split(opts, @args, "Glider.Check.stream/2") do
-      {:ok, _, _} -> :ok
-      {:error, reason} -> raise ArgumentError, reason
+    with {:ok, _, _} <- Procedure.split(opts, @args, "Glider.Check.stream/2") do
+      {start, opts} = Keyword.pop(Keyword.put_new(opts, :limit, 10_000), :after)
+      opts = if partial == true, do: [mixed: true] ++ opts, else: opts
+
+      Procedure.answer(
+        "check.run",
+        start,
+        fn cursor ->
+          with {:ok, report} <- run(db, Keyword.put(opts, :after, cursor)) do
+            {:ok, report, %{complete: report.complete, next: report.after}}
+          end
+        end,
+        fn r -> %{revision: r.revision, fresh: r.fresh} end,
+        &[&1],
+        fn first, now ->
+          if first == now,
+            do: :ok,
+            else: {:error, %Glider.Moved{procedure: "check.run", revision: first.revision}}
+        end,
+        partial == true
+      )
     end
-
-    {start, opts} = Keyword.pop(Keyword.put_new(opts, :limit, 10_000), :after)
-    opts = if partial == true, do: [mixed: true] ++ opts, else: opts
-
-    Procedure.stream(
-      start,
-      fn cursor ->
-        with {:ok, report} <- run(db, Keyword.put(opts, :after, cursor)) do
-          {:ok, report, %{complete: report.complete, next: report.after}}
-        end
-      end,
-      &[&1],
-      partial == true,
-      "check.run"
-    )
   end
 
   # ------------------------------------------------------------------ private

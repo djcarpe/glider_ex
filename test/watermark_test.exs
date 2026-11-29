@@ -3,6 +3,8 @@ defmodule Glider.WatermarkTest do
   # engine's review found, reproduced through Elixir.
   use ExUnit.Case, async: true
 
+  defp ok!({:ok, answer}), do: answer
+
   alias Glider.Changes
   alias Glider.Changes.{Change, Slice, Unanswerable}
   alias Glider.Procedure
@@ -41,7 +43,7 @@ defmodule Glider.WatermarkTest do
         assert {:ok, %Slice{changes: [], complete: true, complete_up_to: kept}} =
                  Changes.since(db, rev0)
 
-        assert [] = Enum.to_list(Changes.stream(db, rev0))
+        assert [] = db |> Changes.stream(rev0) |> ok!() |> Enum.to_list()
         send(self(), {:kept, kept})
         # and the transaction carries on
         assert {:ok, 1} = Glider.run(db, "CREATE (:StillWritable)")
@@ -62,7 +64,7 @@ defmodule Glider.WatermarkTest do
     assert up_to == now
     assert length(node_ids(changes)) == 40
 
-    assert db |> Changes.stream(kept, kinds: [:node]) |> Enum.to_list() |> length() ==
+    assert db |> Changes.stream(kept, kinds: [:node]) |> ok!() |> Enum.to_list() |> length() ==
              40
   end
 
@@ -98,6 +100,7 @@ defmodule Glider.WatermarkTest do
     slices =
       db
       |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true)
+      |> ok!()
       |> Stream.with_index()
       |> Enum.map(fn {%Slice{changes: [%Change{id: id} | _]} = s, i} ->
         # the second slice is not fetched yet
@@ -123,6 +126,7 @@ defmodule Glider.WatermarkTest do
     elements =
       db
       |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true)
+      |> ok!()
       |> Stream.with_index()
       |> Enum.map(fn {element, i} ->
         if i == 0 do
@@ -142,13 +146,15 @@ defmodule Glider.WatermarkTest do
     db = journaled()
     {:ok, rev0} = Glider.revision(db)
     for i <- 1..6, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
-    whole = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> Enum.to_list()
+    whole = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> ok!() |> Enum.to_list()
 
-    [first] = db |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true) |> Enum.take(1)
+    [first] =
+      db |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true) |> ok!() |> Enum.take(1)
 
     rest =
       db
       |> Changes.stream(rev0, kinds: [:node], limit: 2, after: first.after)
+      |> ok!()
       |> Enum.to_list()
 
     assert first.changes ++ rest == whole

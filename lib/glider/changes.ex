@@ -53,8 +53,9 @@ defmodule Glider.Changes do
   it was installed or before a `CLEAR`. Asked about a revision it cannot
   answer for, `since/3` returns `{:error, %Glider.Changes.Unanswerable{}}`
   with the engine's reason and, where there is one, the oldest revision it
-  does answer for; `stream/3` raises the same struct from whichever slice
-  meets it (or, with `partial: true`, ends with it as its last element). Neither ever gives an empty list for it: an empty list of
+  does answer for; `stream/3` returns it for the first slice and raises it
+  from any later one (or, with `partial: true`, ends with it as its last
+  element). Neither ever gives an empty list for it: an empty list of
   changes always means nothing changed.
 
   ## Inside a transaction
@@ -237,32 +238,36 @@ defmodule Glider.Changes do
   end
 
   @doc """
-  The changes after `revision` as a lazy stream of `Glider.Changes.Change`,
-  fetched a slice at a time (`:limit` changes a slice) only as the stream
-  is consumed. Each slice continues from the cursor the previous one's end
-  row gave, passed back as given, and the stream ends after the slice that
-  says it is complete. The handle is free between slices.
+  The changes after `revision`, the whole answer, read a slice at a time
+  (`:limit` changes a slice). The call fetches the first slice and returns
+  `{:ok, %Glider.Answer{}}`: its `watermark` is the committed revision the
+  answer is complete up to (keep it, and ask from it next time), its
+  `revision` the one asked from. The answer is an enumerable of
+  `Glider.Changes.Change`, read lazily from then on, each slice continuing
+  from the cursor the previous one's end row gave, passed back as given.
+  The handle is free between slices.
 
-  Whatever way it is consumed, it gives the whole answer or raises: when
-  the journal cannot answer, on the first slice or a later one (a
-  `release/3` or the cap between two slices), the stream raises
-  `Glider.Changes.Unanswerable` (the struct, with its reason and `oldest`,
-  for whoever rescues it); any other failure (a budget stop, a bad
-  argument) raises `Glider.Error`. It never ends early as if complete.
+  When the journal cannot answer at the first slice, the call returns
+  `{:error, %Glider.Changes.Unanswerable{}}` as `since/3` does. When it
+  stops answering at a later one (a `release/3` or the cap between two
+  slices), consuming the answer raises `Glider.Changes.Unanswerable` (the
+  struct, with its reason and `oldest`, for whoever rescues it), whatever
+  way it is consumed; any other failure (a budget stop) raises
+  `Glider.Error`. It never ends early as if complete.
 
-  The cursor carries the first slice's watermark, so a change committed
-  between two slices to an id already passed is not lost: it is listed by
-  the next `since/3` from the revision read before the stream started.
+  The watermark is the first slice's, so a change committed between two
+  slices to an id already passed is not lost: the next question from the
+  watermark lists it.
 
   Takes the options of `since/3`, and:
 
     * `:after` - start from a cursor a slice gave (to carry on after a
       failure, with `partial: true`).
-    * `partial: true` - yield the `Glider.Changes.Slice`s themselves, each
-      with its `after` and `complete_up_to`, and end with the
-      `Glider.Changes.Unanswerable` as the last element (not raised) when
-      the journal cannot go on: an answer that may be partial, for a caller
-      that handles the cut-off itself.
+    * `partial: true` - the answer yields the `Glider.Changes.Slice`s
+      themselves, each with its `after` and `complete_up_to`, and ends with
+      the `Glider.Changes.Unanswerable` as its last element (not raised)
+      when the journal cannot go on: an answer that may be partial, for a
+      caller that handles the cut-off itself.
 
   Inside a transaction it answers as `since/3` does.
 
@@ -271,30 +276,26 @@ defmodule Glider.Changes do
       {:ok, rev} = Glider.revision(db)
       Glider.run!(db, "CREATE (:A), (:B)")
 
+      {:ok, %Glider.Answer{watermark: next_time} = answer} = Glider.Changes.stream(db, rev)
+
       try do
-        ids = for %Glider.Changes.Change{kind: :node, id: id} <- Glider.Changes.stream(db, rev), do: id
+        ids = for %Glider.Changes.Change{kind: :node, id: id} <- answer, do: id
         2 = length(ids)
+        {:ok, ids, next_time}
       rescue
         e in Glider.Changes.Unanswerable -> {:rebuild_from_a_scan, e.oldest}
       end
   """
-  @spec stream(Glider.db(), non_neg_integer(), keyword()) :: Enumerable.t()
+  @spec stream(Glider.db(), non_neg_integer(), keyword()) ::
+          {:ok, Glider.Answer.t()} | {:error, Unanswerable.t() | String.t()}
   def stream(db, revision, opts \\ []) when is_integer(revision) and revision >= 0 do
-    {args, budget} =
-      case Procedure.split(opts, [:kinds, :limit, :after, :partial], "Glider.Changes.stream/3") do
-        {:ok, args, budget} -> {args, budget}
-        {:error, reason} -> raise ArgumentError, reason
-      end
+    with {:ok, args, budget} <-
+           Procedure.split(opts, [:kinds, :limit, :after, :partial], "Glider.Changes.stream/3"),
+         :ok <- Procedure.positive(Keyword.get(args, :limit), "limit:") do
+      {start, args} = Keyword.pop(args, :after)
+      {partial, args} = Keyword.pop(args, :partial, false)
 
-    with {:error, reason} <- Procedure.positive(Keyword.get(args, :limit), "limit:"),
-         do: raise(ArgumentError, reason)
-
-    {start, args} = Keyword.pop(args, :after)
-    {partial, args} = Keyword.pop(args, :partial, false)
-
-    Procedure.stream(
-      start,
-      fn cursor ->
+      fetch = fn cursor ->
         with {:ok, a} <-
                Procedure.sliced(
                  db,
@@ -303,13 +304,29 @@ defmodule Glider.Changes do
                  [max_rows: @max_rows, probe: true] ++ budget
                ),
              {:ok, slice} <- answer(a, revision) do
-          {:ok, slice, a.end}
+          {:ok, slice, %{complete: slice.complete, next: slice.after}}
         end
-      end,
-      & &1.changes,
-      partial == true,
-      "changes.since"
-    )
+      end
+
+      Procedure.answer(
+        "changes.since",
+        start,
+        fetch,
+        fn s -> %{revision: revision, watermark: s.complete_up_to} end,
+        & &1.changes,
+        fn first, now ->
+          if first == now,
+            do: :ok,
+            else:
+              {:error,
+               %Glider.Error{
+                 message: "changes.since: the watermark changed between slices",
+                 query: "changes.since"
+               }}
+        end,
+        partial == true
+      )
+    end
   end
 
   @doc """

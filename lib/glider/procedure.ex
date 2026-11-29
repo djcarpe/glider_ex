@@ -350,38 +350,68 @@ defmodule Glider.Procedure do
   defp cannot_shape(_e, _own, _body, _procedure), do: :ok
 
   @doc false
-  # Slices of one answer as a lazy stream. `fetch.(cursor)` (nil first, or
-  # the caller's `after:`) returns `{:ok, slice, %{complete:, next:}}` or
-  # `{:error, reason}`; the stream follows `next` exactly as given and stops
-  # after the slice that says it is complete.
+  # One answer in slices, as a `Glider.Answer`. The first slice is fetched
+  # now: `fetch.(cursor)` (the caller's `after:` or nil) returns `{:ok,
+  # slice, %{complete:, next:}}` or `{:error, reason}`, and an error of the
+  # first slice is the call's `{:error, reason}`. `facts.(slice)` gives the
+  # answer's facts (kept, revision, fresh, watermark) from it. The rest is
+  # read lazily, following `next` exactly as given, and stops after the
+  # slice that says it is complete.
   #
-  # By default (`partial: false`) it yields `items.(slice)` for each slice,
-  # and a slice that cannot be had raises: an exception struct (a reason the
-  # engine gave as data, or a computed answer that moved) is raised as it
-  # is, anything else as `Glider.Error`. So whatever a caller writes gets the
-  # whole answer from one state or an exception.
+  # By default (`partial: false`) the answer yields `items.(slice)` for each
+  # slice, and raises when a later slice cannot be had: an exception struct
+  # (a reason the engine gave as data, or `Glider.Moved`) as it is,
+  # anything else as `Glider.Error`. A later slice whose facts differ from
+  # the first's (`same.(first_facts, facts)` not `:ok`) raises what `same`
+  # returns. So whatever a caller writes gets the whole answer about the
+  # state the facts describe, or an exception.
   #
   # With `partial: true` it yields the slices themselves and, when the
   # engine cannot go on, that struct as the last element; only a failure
   # that is not data (a budget stop, a bad argument) raises.
-  def stream(start, fetch, items, partial?, query) do
-    Stream.resource(
-      fn -> {:next, start} end,
-      fn
-        :done ->
-          {:halt, :done}
+  def answer(procedure, start, fetch, facts, items, same, partial?) do
+    with {:ok, first, end_} <- fetch.(start) do
+      f = facts.(first)
 
-        {:next, cursor} ->
-          case fetch.(cursor) do
-            {:ok, slice, %{complete: true}} -> {emit(slice, items, partial?), :done}
-            {:ok, slice, %{next: next}} -> {emit(slice, items, partial?), {:next, next}}
-            {:error, %{__exception__: true} = e} when partial? -> {[e], :done}
-            {:error, %{__exception__: true} = e} -> raise e
-            {:error, reason} -> raise Glider.Error, message: reason, query: query
-          end
-      end,
-      fn _ -> :ok end
-    )
+      rest =
+        Stream.resource(
+          fn -> if end_.complete, do: :done, else: {:next, end_.next} end,
+          fn
+            :done ->
+              {:halt, :done}
+
+            {:next, cursor} ->
+              case fetch.(cursor) do
+                {:ok, slice, e} ->
+                  if not partial? do
+                    with {:error, ex} <- same.(f, facts.(slice)), do: raise(ex)
+                  end
+
+                  {emit(slice, items, partial?), if(e.complete, do: :done, else: {:next, e.next})}
+
+                {:error, %{__exception__: true} = ex} when partial? ->
+                  {[ex], :done}
+
+                {:error, %{__exception__: true} = ex} ->
+                  raise ex
+
+                {:error, reason} ->
+                  raise Glider.Error, message: reason, query: procedure
+              end
+          end,
+          fn _ -> :ok end
+        )
+
+      {:ok,
+       struct(
+         Glider.Answer,
+         Map.merge(f, %{
+           procedure: procedure,
+           partial: partial?,
+           items: Stream.concat(emit(first, items, partial?), rest)
+         })
+       )}
+    end
   end
 
   defp emit(slice, _items, true), do: [slice]
