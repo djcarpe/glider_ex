@@ -63,16 +63,56 @@ defmodule Glider.ReviewX2Pass3Test do
     end
   end
 
-  test "continued by hand after a write, the instances are Moved unless mixed is asked for" do
+  test "continued by hand after a write, the instances are Moved, mixed or not" do
     {db, opts} = instances_db()
     {:ok, first} = Structure.templates(db, opts ++ [limit: 5])
     Glider.run!(db, "MATCH (s:S {code: 'S5'}) DETACH DELETE s")
 
-    assert {:error, %Glider.Structure.StaleRecord{}} =
+    # the engine itself refuses the continuation (reason moved): its place in
+    # a list worked out at each call cannot be found again in another graph
+    assert {:error, %Glider.Moved{procedure: "structure.templates"}} =
              Structure.templates(db, opts ++ [limit: 5, after: first.after])
 
-    assert {:ok, %Slice{fresh: :stale}} =
+    # so mixed: true cannot give a mixed slice of it either
+    assert {:error, %Glider.Moved{}} =
              Structure.templates(db, opts ++ [limit: 5, after: first.after, mixed: true])
+
+    # and a partial stream ends with it as data
+    {:ok, answer} = Structure.stream(db, :templates, opts ++ [limit: 5, partial: true])
+    Glider.run!(db, "MATCH (s:S {code: 'S6'}) DETACH DELETE s")
+    assert [%Slice{complete: false}, %Glider.Moved{}] = Enum.to_list(answer)
+  end
+
+  test "the engine's moved, for real, on every list worked out at each call" do
+    {:ok, db} = Glider.open()
+    :ok = Structure.install(db)
+
+    for i <- 1..12 do
+      Glider.run!(db, "CREATE (s:S {k: $k})-[:H]->(:E {k: $k}), (s)-[:H]->(:F)", k: rem(i, 4))
+    end
+
+    {:ok, %Slice{rows: [%{"template" => t}]}} = Structure.templates(db, types: ["H"])
+
+    lists = [
+      classes: fn o -> Structure.classes(db, [labels: ["S"], keys: ["k"], min_size: 1] ++ o) end,
+      instances: fn o -> Structure.templates(db, [types: ["H"], instances: t] ++ o) end,
+      paths: fn o -> Structure.paths(db, [types: ["H"]] ++ o) end
+    ]
+
+    for {name, call} <- lists do
+      {:ok, %Slice{complete: false, after: cursor}} = call.(limit: 1)
+      Glider.run!(db, "CREATE (:S {k: 9})-[:H]->(:E {k: 9})")
+      assert {:error, %Glider.Moved{}} = call.(limit: 1, after: cursor), "#{name}"
+      assert {:error, %Glider.Moved{}} = call.(limit: 1, after: cursor, mixed: true), "#{name}"
+    end
+
+    # a list keyed by node id goes on across a change, and mixed: gives it
+    {:ok, %Slice{after: cursor}} = Structure.colors(db, limit: 3)
+    Glider.run!(db, "CREATE (:Late)")
+    assert {:error, %Glider.Moved{}} = Structure.colors(db, limit: 3, after: cursor)
+
+    assert {:ok, %Slice{fresh: :stale}} =
+             Structure.colors(db, limit: 3, after: cursor, mixed: true)
   end
 
   test "a kept colouring read with identity: reads the graph too" do

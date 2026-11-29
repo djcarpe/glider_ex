@@ -95,7 +95,12 @@ defmodule Glider.Replication do
     force = Keyword.get(opts, :force_snapshot, false)
     retention = Keyword.get(opts, :enforce_retention, false)
     started = System.monotonic_time()
-    result = Native.memory_replication_sync(db, url, native_opts(opts), force, retention)
+
+    result =
+      Glider.Turn.reply(fn ->
+        Native.memory_replication_sync(db, url, native_opts(opts), force, retention)
+      end)
+
     emit(result, started, %{path: nil, db: db, url: url})
   end
 
@@ -174,9 +179,13 @@ defmodule Glider.Replication do
     do: Native.replication_listing(url, generation, native_opts(opts))
 
   @doc "Committed log of `source` (a path, or a memory graph's handle) not yet at `url`, in bytes."
-  @spec lag(Path.t() | Glider.db(), url(), keyword()) :: {:ok, non_neg_integer()} | {:error, String.t()}
+  @spec lag(Path.t() | Glider.db(), url(), keyword()) ::
+          {:ok, non_neg_integer()} | {:error, String.t()}
   def lag(source, url, opts \\ [])
-  def lag(db, url, opts) when is_reference(db), do: Native.memory_replication_lag(db, url, native_opts(opts))
+
+  def lag(db, url, opts) when is_reference(db),
+    do: Glider.Turn.reply(fn -> Native.memory_replication_lag(db, url, native_opts(opts)) end)
+
   def lag(path, url, opts), do: Native.replication_lag(to_string(path), url, native_opts(opts))
 
   @doc """
@@ -190,7 +199,10 @@ defmodule Glider.Replication do
   def enforce_retention(source, url, opts \\ [])
 
   def enforce_retention(db, url, opts) when is_reference(db),
-    do: Native.memory_replication_enforce_retention(db, url, native_opts(opts))
+    do:
+      Glider.Turn.reply(fn ->
+        Native.memory_replication_enforce_retention(db, url, native_opts(opts))
+      end)
 
   def enforce_retention(path, url, opts),
     do: Native.replication_enforce_retention(to_string(path), url, native_opts(opts))

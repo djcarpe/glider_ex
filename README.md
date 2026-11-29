@@ -243,7 +243,10 @@ kept record, the graph now, or both.
 A partial or mixed answer is given only when asked for by name:
 `partial: true` on a stream yields the slices themselves (with `after`,
 `kept`, `revision`, `fresh`) and ends with the struct as its last element;
-`mixed: true` on a call continued with `after:` accepts a slice of a
+`mixed: true` on a call continued with `after:` (for answers keyed by an
+id: `colors`, `paths` of chains, `expand` of a template, `check.run`; over
+a list worked out at each call the engine refuses a continuation after a
+change itself, reason `moved`, given as `Glider.Moved`) accepts a slice of a
 database that moved since the first. To carry on after a failure, start a
 `partial: true` stream with `after:` set to the last slice's `after`.
 
@@ -252,21 +255,10 @@ another record being kept or dropped (not a write that changes nothing, a
 read, or a rolled-back transaction), so on a database written all the time
 an answer of several slices read from the graph will move. The ways to one
 state, in order: keep the answer (`colors(store:)`) and read the kept
-record, whose rows are one keeping however the graph moves; on a handle
-that no more than a few other processes use, read it inside
-`Glider.transaction/2`, which makes every other user of the handle wait
-until it ends; or accept a mixed answer by name (`Glider.Moved` has the
-examples). The transaction route has a cliff. Statements, the
-transaction's own included, run on the BEAM's dirty CPU schedulers
-(`:erlang.system_info(:dirty_cpu_schedulers)`, one per core by default),
-and a process calling the handle while the transaction is open holds one
-while it waits. Once about that many other processes use the handle (a
-handful on a small machine), they hold them all and nothing moves: each
-waiting call fails after 60 s with "timed out waiting for another
-process's transaction", and callers that retry keep the stall going for as
-long as they keep coming, with no fixed end. Do not use this route on a
-handle that more than a few other processes use (a known limit of the
-handle, with its own fix to come).
+record, whose rows are one keeping however the graph moves; read it inside
+`Glider.transaction/2`, which makes every other user of the handle wait in
+line until it ends (see "Concurrency"); or accept a mixed answer by name
+(`Glider.Moved` has the examples).
 
 An answer that reads a kept record and the graph together (a dictionary's
 instances, reads with `identity:`) whose record is not fresh cannot be
@@ -371,10 +363,47 @@ the endpoints of any returned relationship pulled in — so
 ## Concurrency
 
 A handle is safe to share between processes, but **calls against one handle are
-serialised** by a mutex in the NIF: the engine is single-threaded, so
-concurrent access would be a data race, not merely slow. Reads do not run in
-parallel. The test suite hammers one handle from 16 schedulers to
-prove the serialisation holds.
+serialised**: the engine is single-threaded, so concurrent access would be a
+data race, not merely slow. Reads do not run in parallel. The test suite
+hammers one handle from 16 schedulers to prove the serialisation holds.
+
+**Waiting costs nothing but the wait.** A call that finds the handle taken
+(another process's transaction open, or another call running) joins the
+handle's line and waits in `receive`: it holds no scheduler, normal or
+dirty, and uses no processor time. Waiters are served in the order they
+came, each once; while a transaction is open its owner's own calls go ahead
+of the line. So a transaction runs as fast with a thousand processes
+waiting for the handle as with none, other handles are not slowed, and the
+line costs a process blocked in `receive` per waiter. A waiter that is
+killed leaves the line; an owner that dies has its transaction rolled back
+and the next in line goes on at once.
+
+A turn the head of the line does not take within 250 ms (it is suspended,
+busy with other work, or gone; `config :glider_ex, turn_hold:` sets it) is
+passed on to the next, and the head goes to the back of the line, where it
+finds its place when it calls. So a handle with callers waiting is never
+held by one that does not come for longer than that.
+
+How long a call waits: by default, a wait for another process's
+transaction ends after 60 s with `{:error, "timed out waiting for another
+process's transaction"}` (`config :glider_ex, transaction_wait:` sets the
+limit), and a wait only behind other calls (no transaction open) lasts as
+long as they take. A call given `wait: milliseconds` (`query/4`, `cursor/4`,
+`transaction/3`, and every function of `Glider.Changes`, `Glider.Check`,
+`Glider.Structure` and `health/2`) waits at most that long in all, then gets
+the same error and leaves the line. A statement's own budget
+(`:max_millis`, `:max_steps`) starts when the statement starts: time spent
+waiting for the handle does not count against it.
+
+The few calls that never queue: metrics reads (`Glider.Telemetry.metrics/1`,
+`prometheus/1`, `otlp_metrics/2`, `emit_db_metrics/1`) never wait, and while
+a call is running they report a handle's values as the last read found them
+(at open, at the latest); `close/1` waits for a running call ahead of the
+line, and not for another process's transaction (it rolls it back); a
+memory database's replication pass (`Glider.Replication.sync/3`, `lag/3`,
+`enforce_retention/3`) waits for a running call on a thread of its own,
+while the calling process waits in `receive`. `Glider.health/2` reports how
+many are waiting (`waiting`).
 
 For a supervised single writer, wrap the handle in a `GenServer`. For read
 parallelism, open several handles onto separate graphs rather than sharing one.
@@ -474,6 +503,35 @@ replicated, and pays nothing for it.
 
 Notes for code written against earlier versions of this binding:
 
+Waiting for a handle (since the derived-data branch at `d5f6bce`):
+
+- A process calling a handle while another holds a transaction, or while
+  another call runs, waits in `receive` instead of inside the native code:
+  it holds no scheduler, and callers are served in the order they came.
+  Nothing to change in calling code; a transaction no longer slows down as
+  more processes wait for its handle, and the documents no longer warn
+  against reading inside a transaction on a busy handle.
+- The 60 s limit on waiting for another process's transaction is the same,
+  with the same error, and can be set: `config :glider_ex,
+  transaction_wait: milliseconds`.
+- A call can bound its own wait: `wait: milliseconds` on `query/4`,
+  `cursor/4`, `transaction/3` and the wrappers. A turn not taken within
+  250 ms passes on (`config :glider_ex, turn_hold:`).
+- Metrics reads never wait: while a call is running they report the last
+  values read. `close/1` waits for a running call in line, ahead of others.
+  A memory database's replication pass runs on a thread of its own.
+- A statement's `:max_millis` starts when the statement starts, not when
+  the call was made.
+- With glider at 4a4dec1, continuing a list worked out from the graph at
+  each call (`Glider.Structure.templates/2` in every form, `classes/2`,
+  `paths/2` of patterns, `plan/2`'s candidates, `expand/3` of a chain)
+  after the graph changed is `{:error, %Glider.Moved{}}` (the engine's
+  reason `moved`), `mixed: true` or not; a `partial: true` stream ends with
+  it. It used to answer, sometimes with an empty slice called complete.
+- `Glider.Health` gains `waiting`, the number of processes in the handle's
+  line.
+
+
 From the release (`71b76d2`, before the derived-data work). `Glider.Changes`,
 `Glider.Check`, `Glider.Structure`, `Glider.Moved`, `Glider.health/2`,
 `revision/2` and `generation/2` are new; what changed in what was there:
@@ -500,8 +558,10 @@ From the release (`71b76d2`, before the derived-data work). `Glider.Changes`,
   `health/2` saw it first.
 - A process killed while it waits to begin a transaction no longer leaves
   the handle owned by a dead process.
-- Requires glider at a05fd7b or later: an older engine's end row has six
-  fields and is refused as breaking the contract.
+- Requires glider at 4a4dec1 or later: an older engine's end row has six
+  fields and is refused as breaking the contract, and an engine that knows
+  no `moved` answers a continuation of a list worked out at each call over
+  a changed graph instead of refusing it.
 
 From the derived-data branch as first reviewed (`3f31061`), for code
 already written against it:

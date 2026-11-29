@@ -71,6 +71,8 @@ defmodule Glider.Health do
       installed (and not skipped with `changes: false`), else `nil`.
     * `read_error` - the storage read error the engine has recorded since
       it was last reported, or `nil`.
+    * `waiting` - how many processes are waiting for their turn on the
+      handle (behind another process's transaction or a running call).
   """
 
   @type t :: %__MODULE__{
@@ -84,7 +86,8 @@ defmodule Glider.Health do
           log_bytes: non_neg_integer(),
           extensions: [%{name: String.t(), version: String.t()}],
           changes: Glider.Changes.Status.t() | nil,
-          read_error: String.t() | nil
+          read_error: String.t() | nil,
+          waiting: non_neg_integer()
         }
 
   defstruct [
@@ -98,6 +101,7 @@ defmodule Glider.Health do
     :log_bytes,
     :changes,
     :read_error,
+    waiting: 0,
     extensions: []
   ]
 end

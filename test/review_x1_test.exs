@@ -65,7 +65,9 @@ defmodule Glider.ReviewX1Test do
         send(parent, :holder_done)
       end)
 
-    assert_receive :holding
+    # (a generous wait: on a loaded machine starting the holder can take
+    # longer than the default 100 ms; this is about the machine)
+    assert_receive :holding, 5_000
     holder
   end
 

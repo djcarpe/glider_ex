@@ -87,7 +87,8 @@ defmodule Glider.Structure do
   | `classes/2` with `by: :colors, colors:` | a kept colouring's rows only | as `read/3` |
   | `read/3`, `classes(by: :colors, colors:)` with `identity:` | a kept colouring, and identity values from the graph now | `Replaced`; `Glider.Moved` if the record turns stale during the answer; `Glider.Structure.StaleRecord` if it was not fresh when the answer began |
   | `templates/2`, `expand/3`, `plan/2` with `dictionary:` | a kept dictionary, and which nodes are instances from the graph now | as the row above |
-  | `colors/2`, `classes/2`, `templates/2`, `paths/2`, `plan/2`, `expand/3` otherwise | the graph now | `Glider.Moved` once the database moved |
+  | `colors/2`, `paths(kind: :chains)`, `expand/3` of a template, otherwise | the graph now, keyed by id | `Glider.Moved` once the database moved; with `mixed: true`, the slice, saying `fresh: :stale` |
+  | `templates/2`, `classes/2`, `paths/2` of patterns, `plan/2`, `expand/3` of a chain, otherwise | a list worked out from the graph now | `Glider.Moved` once the database moved, from the engine itself (its reason `moved`), `mixed:` or not |
   | `compact/4`, `dictionary_text/3` | a kept dictionary (and, for `compact/4`, the selection now) | one statement: one state |
   | `Glider.Check.run/2` | the graph now | `Glider.Moved` once the database moved |
 
@@ -108,7 +109,9 @@ defmodule Glider.Structure do
   dictionary's own apply), and the like. What counts as moved, and the
   ways to an answer on a busy database, are in `Glider.Moved`. A caller
   that accepts a mix of states passes `mixed: true` to a call continued
-  with `after:` and gets the slice, saying `fresh: :stale`.
+  with `after:` and gets the slice, saying `fresh: :stale`, where the table
+  says so: over a list worked out at each call the engine refuses such a
+  continuation itself.
 
   `stream/3` returns the answer's facts (`kept`, `revision`, `fresh`) with
   an enumerable that gives the rows of one whole answer or raises; its
@@ -958,6 +961,12 @@ defmodule Glider.Structure do
 
   defp cannot(%{reason: :replaced} = e, message, _procedure),
     do: %Replaced{kept: e.kept, revision: e.revision, message: message}
+
+  # The engine refused to continue a list worked out from the graph at each
+  # call (templates, classes, paths of patterns, plan's candidates, expand
+  # of a chain) over a graph that changed: what `Glider.Moved` says.
+  defp cannot(%{reason: :moved} = e, _message, procedure),
+    do: %Glider.Moved{procedure: procedure, revision: e.revision}
 
   defp cannot(%{reason: :keep_again} = e, message, _procedure),
     do: %KeepAgain{kept: e.kept, revision: e.revision, message: message}

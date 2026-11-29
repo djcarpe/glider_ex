@@ -60,8 +60,12 @@ defmodule Glider do
   ## Concurrency
 
   A handle is safe to share between processes, but calls against one handle are
-  **serialised** by a mutex inside the NIF. If you want a single writer with a
-  supervised lifecycle, put the handle in a `GenServer` and call through it.
+  **serialised**. A call that finds the handle taken (another process's
+  transaction, or another call running) waits in line in `receive`, holding
+  no scheduler, and is served in the order it came; a wait for another
+  process's transaction gives up after 60 s (`config :glider_ex,
+  transaction_wait:`). If you want a single writer with a supervised
+  lifecycle, put the handle in a `GenServer` and call through it.
 
   All potentially slow work (queries, algorithms, opening a file, import,
   export, checkpoints) runs on a dirty scheduler, so a long-running PageRank
@@ -257,7 +261,7 @@ defmodule Glider do
     meta = %{db: db, query: q}
 
     :telemetry.span([:glider, :query], meta, fn ->
-      case Native.query(db, q, params) do
+      case Glider.Turn.call(db, fn -> Native.query(db, q, params) end) do
         {:ok, {map, op}} ->
           {{:ok, to_result(map)}, Glider.Telemetry.measurements(op),
            Glider.Telemetry.stop_metadata(meta, op, :ok)}
@@ -279,7 +283,16 @@ defmodule Glider do
   The statement's own budget: `:max_millis` (how long matching may run) and
   `:max_steps` (how many bindings it may try). Past either, the statement
   stops with `{:error, "statement stopped: …"}` and the database is released;
-  without them it runs to its end, which nothing can interrupt.
+  without them it runs to its end, which nothing can interrupt. The budget
+  covers the statement from when it starts: time spent waiting for the
+  handle (behind another process's transaction or other calls) does not
+  count against `:max_millis`.
+
+  `:wait` (milliseconds) bounds that wait instead: a call still waiting for
+  its turn after it returns `{:error, "timed out waiting for another
+  process's transaction"}` and has left the line. Without it, a wait for
+  another process's transaction ends after 60 s (`config :glider_ex,
+  transaction_wait:`) and a wait behind running calls has no limit.
   """
   def query(db, %Query{} = q, params, opts) do
     {cypher, own} = Query.to_cypher(q)
@@ -289,15 +302,21 @@ defmodule Glider do
   def query(db, q, params, opts) when is_binary(q) and is_list(opts) do
     with :ok <- not_compact(db, q),
          {:ok, result} <-
-           Native.query_bounded(
+           Glider.Turn.call(
              db,
-             q,
-             Map.to_list(stringify(params)),
-             Keyword.get(opts, :max_rows, 10_000),
-             bytes(Keyword.get(opts, :max_bytes, 8 <<< 20)),
-             Keyword.get(opts, :graph, false),
-             {budget(opts, :max_millis), budget(opts, :max_steps)},
-             false
+             fn ->
+               Native.query_bounded(
+                 db,
+                 q,
+                 Map.to_list(stringify(params)),
+                 Keyword.get(opts, :max_rows, 10_000),
+                 bytes(Keyword.get(opts, :max_bytes, 8 <<< 20)),
+                 Keyword.get(opts, :graph, false),
+                 {budget(opts, :max_millis), budget(opts, :max_steps)},
+                 false
+               )
+             end,
+             wait(opts)
            ) do
       {:ok, to_result(result)}
     end
@@ -329,15 +348,39 @@ defmodule Glider do
   open fails, releasing the database, once the budget is spent.
   """
   def cursor(db, q, params \\ [], opts \\ []) do
-    Native.cursor_open(
+    params = Map.to_list(stringify(params))
+
+    Glider.Turn.call(
       db,
-      q,
-      Map.to_list(stringify(params)),
-      Keyword.get(opts, :max_rows, 1000),
-      bytes(Keyword.get(opts, :max_bytes, 1 <<< 20)),
-      budget(opts, :max_millis),
-      budget(opts, :max_steps)
+      fn ->
+        Native.cursor_open(
+          db,
+          q,
+          params,
+          Keyword.get(opts, :max_rows, 1000),
+          bytes(Keyword.get(opts, :max_bytes, 1 <<< 20)),
+          budget(opts, :max_millis),
+          budget(opts, :max_steps)
+        )
+      end,
+      wait(opts)
     )
+  end
+
+  @doc false
+  # How long a call is willing to wait for its turn: `wait: ms`, or nil for
+  # the default (see "Concurrency" in the README).
+  def wait(opts) do
+    case Keyword.get(opts, :wait) do
+      nil ->
+        nil
+
+      n when is_integer(n) and n >= 0 ->
+        n
+
+      other ->
+        raise ArgumentError, "wait must be a whole number of milliseconds, got: #{inspect(other)}"
+    end
   end
 
   # 0 is "no budget" to the NIF
@@ -387,7 +430,7 @@ defmodule Glider do
   end
 
   @doc "Stream JSONL to a new server-side file; refuses to overwrite an existing file."
-  def export_file(db, path), do: Native.export_file(db, path)
+  def export_file(db, path), do: Glider.Turn.call(db, fn -> Native.export_file(db, path) end)
 
   @doc """
   Stream JSONL from a server-side file. Keys and ids are remapped on disk.
@@ -404,7 +447,9 @@ defmodule Glider do
   end
 
   defp do_import_file(db, path, opts) do
-    case Native.import_file(db, path, bytes(Keyword.get(opts, :max_record_bytes, 1 <<< 20))) do
+    max = bytes(Keyword.get(opts, :max_record_bytes, 1 <<< 20))
+
+    case Glider.Turn.call(db, fn -> Native.import_file(db, path, max) end) do
       {:ok, {nodes, edges}} -> {:ok, %{nodes: nodes, edges: edges}}
       {:error, _} = error -> error
     end
@@ -424,7 +469,7 @@ defmodule Glider do
       statements =
         Enum.map(statements, fn {q, params} -> {q, Map.to_list(stringify(params))} end)
 
-      Native.write_batch(db, statements)
+      Glider.Turn.call(db, fn -> Native.write_batch(db, statements) end)
     end
   end
 
@@ -547,6 +592,11 @@ defmodule Glider do
   question the change journal cannot answer, a stale kept record under
   `fresh: :require`) is not a failure at all.
 
+  While it is open, other processes' calls on `db` wait in line (in
+  `receive`, holding no scheduler) and are served in the order they came
+  once it ends; one still waiting after 60 s gets `{:error, "timed out
+  waiting for another process's transaction"}`.
+
   Calling `transaction/2` while the process already holds a transaction on
   `db` runs `fun` inside it, and returns `{:error, "nothing will be
   committed: ... (<the first failure>)"}` when a statement of the
@@ -565,8 +615,19 @@ defmodule Glider do
   rolled back itself (a failed write hook, a memory graph past
   `:max_memory`) cannot commit in part either.
   """
-  @spec transaction(db(), (-> result)) :: {:ok, result} | {:error, term()} when result: term()
-  def transaction(db, fun) when is_function(fun, 0) do
+  @spec transaction(db(), (-> result), keyword()) :: {:ok, result} | {:error, term()}
+        when result: term()
+  def transaction(db, fun, opts \\ []) when is_function(fun, 0) and is_list(opts) do
+    case Keyword.keys(opts) -- [:wait] do
+      [] ->
+        open_transaction(db, fun, wait(opts))
+
+      bad ->
+        {:error, "Glider.transaction/3 has no option #{Enum.map_join(bad, ", ", &inspect/1)}"}
+    end
+  end
+
+  defp open_transaction(db, fun, wait) do
     if Native.in_transaction(db) do
       result = fun.()
 
@@ -585,7 +646,8 @@ defmodule Glider do
       # A span around the whole transaction: with Glider.OpenTelemetry its
       # statements become children of it.
       instrument(:transaction, %{db: db}, fn ->
-        with {:ok, :ok} <- Native.begin(db), do: run_transaction(db, fun)
+        with {:ok, :ok} <- Glider.Turn.call(db, fn -> Native.begin(db) end, wait),
+             do: run_transaction(db, fun)
       end)
     end
   end
@@ -596,15 +658,15 @@ defmodule Glider do
         fun.()
       catch
         :throw, {:glider_rollback, ^db, value} ->
-          _ = Native.rollback(db)
+          _ = Glider.Turn.call(db, fn -> Native.rollback(db) end)
           throw({:glider_rolled_back, value})
 
         kind, reason ->
-          _ = Native.rollback(db)
+          _ = Glider.Turn.call(db, fn -> Native.rollback(db) end)
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
-    case Native.commit(db) do
+    case Glider.Turn.call(db, fn -> Native.commit(db) end) do
       {:ok, :ok} -> {:ok, result}
       {:error, reason} -> {:error, reason}
     end
@@ -635,7 +697,7 @@ defmodule Glider do
   """
   @spec schema(db()) :: {:ok, map()} | {:error, String.t()}
   def schema(db) do
-    case Native.schema(db) do
+    case Glider.Turn.call(db, fn -> Native.schema(db) end) do
       {:ok, json} -> {:ok, decode_schema(json)}
       {:error, reason} -> {:error, reason}
     end
@@ -644,7 +706,7 @@ defmodule Glider do
   @doc "Neighbours of one node, in both directions, capped by `limit`."
   @spec expand(db(), non_neg_integer(), pos_integer()) :: {:ok, map()} | {:error, String.t()}
   def expand(db, id, limit \\ 50) when is_integer(id) and id >= 0 do
-    Native.expand(db, id, limit)
+    Glider.Turn.call(db, fn -> Native.expand(db, id, limit) end)
   end
 
   @doc """
@@ -663,14 +725,18 @@ defmodule Glider do
   def import_jsonl(db, jsonl) when is_binary(jsonl) do
     with :ok <- outside_transaction(db, "Glider.import_jsonl/2") do
       instrument(:import, %{db: db, bytes: byte_size(jsonl)}, fn ->
-        Native.import_jsonl(db, jsonl)
+        Glider.Turn.call(db, fn -> Native.import_jsonl(db, jsonl) end)
       end)
     end
   end
 
   @doc "Dump the whole graph as JSON Lines, re-importable by `import_jsonl/2`."
   @spec export_jsonl(db()) :: {:ok, String.t()} | {:error, String.t()}
-  def export_jsonl(db), do: instrument(:export, %{db: db}, fn -> Native.export_jsonl(db) end)
+  def export_jsonl(db),
+    do:
+      instrument(:export, %{db: db}, fn ->
+        Glider.Turn.call(db, fn -> Native.export_jsonl(db) end)
+      end)
 
   @doc """
   Extensions available in this build and whether this database installed
@@ -732,7 +798,7 @@ defmodule Glider do
     # A read error the engine recorded is moved onto the handle first (as
     # health/2 does), so it is reported here the same whether or not a
     # probe took it from the engine before; it stays for the next statement.
-    with {:ok, kept} <- Native.read_error(db),
+    with {:ok, kept} <- Glider.Turn.call(db, fn -> Native.read_error(db) end),
          {:ok, r} <- query(db, "STATS") do
       stats = Map.new(r.rows, fn [k, v] -> {k, v} end)
       {:ok, if(kept, do: Map.put_new(stats, "integrity_error", kept), else: stats)}
@@ -809,12 +875,12 @@ defmodule Glider do
   def health(db, opts \\ []) do
     with {:ok, args, budget} <- Glider.Procedure.split(opts, [:changes], "Glider.health/2"),
          probe = [probe: true] ++ budget,
-         {:ok, read_error} <- Native.read_error(db),
+         {:ok, read_error} <- Glider.Turn.call(db, fn -> Native.read_error(db) end, wait(budget)),
          {:ok, stats} <- stats_bounded(db, budget, [probe: true], "Glider.health/2"),
          {:ok, installed} <- installed_extensions(db, probe),
          {:ok, changes} <-
            changes_status(db, installed, Keyword.get(args, :changes, true), budget),
-         {:ok, later} <- Native.read_error(db) do
+         {:ok, later} <- Glider.Turn.call(db, fn -> Native.read_error(db) end, wait(budget)) do
       memory =
         stats["memory_bytes"] ||
           (stats["cached_pages"] && stats["page_size"] &&
@@ -832,7 +898,8 @@ defmodule Glider do
          log_bytes: stats["log_bytes"],
          extensions: installed,
          changes: changes,
-         read_error: stats["integrity_error"] || read_error || later
+         read_error: stats["integrity_error"] || read_error || later,
+         waiting: Native.waiting(db)
        }}
     end
   end
@@ -874,7 +941,9 @@ defmodule Glider do
   @spec checkpoint(db()) :: :ok | {:error, String.t()}
   def checkpoint(db) do
     with :ok <- outside_transaction(db, "Glider.checkpoint/1") do
-      instrument(:checkpoint, %{db: db}, fn -> unwrap_ok(Native.checkpoint(db)) end)
+      instrument(:checkpoint, %{db: db}, fn ->
+        unwrap_ok(Glider.Turn.call(db, fn -> Native.checkpoint(db) end))
+      end)
     end
   end
 
@@ -884,16 +953,26 @@ defmodule Glider do
   glider's `docs/REPLICATION.md`.
   """
   @spec poll_replication(db()) :: :ok | {:error, String.t()}
-  def poll_replication(db), do: unwrap_ok(Native.poll_replication(db))
+  def poll_replication(db),
+    do: unwrap_ok(Glider.Turn.call(db, fn -> Native.poll_replication(db) end))
 
   @doc """
   Release the graph and its file lock now, rather than at garbage collection.
 
   Safe to call more than once. Any later call on the handle returns
   `{:error, "this graph is closed"}`.
+
+  It waits for a call running now, ahead of the line, and not for another
+  process's transaction: that is rolled back, and everyone in the line is
+  told the graph is closed.
   """
   @spec close(db()) :: :ok
-  def close(db), do: Native.close(db)
+  def close(db) do
+    case Glider.Turn.call(db, fn -> Native.close(db) end) do
+      {:ok, :ok} -> :ok
+      other -> other
+    end
+  end
 
   @doc "The version of the underlying glider engine."
   @spec version() :: String.t()
