@@ -142,7 +142,12 @@ defmodule Glider.CheckTest do
     assert is_binary(first.after)
     # the handle is usable between slices
     assert {:ok, _} = Glider.revision(db)
-    assert_raise ArgumentError, fn -> Check.stream(db, after: first.after) end
+    # a stream can be started from a cursor a report gave
+    rest = db |> Check.stream(limit: 2, after: first.after) |> Enum.to_list()
+    whole = db |> Check.stream(limit: 2) |> Enum.to_list()
+    assert Enum.flat_map([first | rest], & &1.summaries) == Enum.flat_map(whole, & &1.summaries)
+    assert List.last(whole).complete and List.last(whole).fresh == :fresh
+    assert_raise ArgumentError, fn -> Check.stream(db, bogus: 1) end
   end
 
   test "options are allow-listed and the extension must be installed" do

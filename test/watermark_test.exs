@@ -41,7 +41,7 @@ defmodule Glider.WatermarkTest do
         assert {:ok, %Slice{changes: [], complete: true, complete_up_to: kept}} =
                  Changes.since(db, rev0)
 
-        assert Enum.to_list(Changes.stream(db, rev0)) == []
+        assert [%Slice{changes: [], complete: true}] = Enum.to_list(Changes.stream(db, rev0))
         send(self(), {:kept, kept})
         # and the transaction carries on
         assert {:ok, 1} = Glider.run(db, "CREATE (:StillWritable)")
@@ -61,7 +61,9 @@ defmodule Glider.WatermarkTest do
 
     assert up_to == now
     assert length(node_ids(changes)) == 40
-    assert length(Enum.to_list(Changes.stream(db, kept, kinds: [:node]))) == 40
+
+    assert db |> Changes.stream(kept, kinds: [:node]) |> Enum.flat_map(& &1.changes) |> length() ==
+             40
   end
 
   test "a commit between two slices to an id already passed is listed from the watermark" do
@@ -92,43 +94,64 @@ defmodule Glider.WatermarkTest do
     db = journaled()
     {:ok, rev0} = Glider.revision(db)
     for i <- 1..6, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
-    {:ok, before} = Glider.revision(db)
 
-    seen =
+    slices =
       db
       |> Changes.stream(rev0, kinds: [:node], limit: 2)
       |> Stream.with_index()
-      |> Enum.map(fn {%Change{id: id}, i} ->
+      |> Enum.map(fn {%Slice{changes: [%Change{id: id} | _]} = s, i} ->
         # the second slice is not fetched yet
         if i == 0, do: Glider.run!(db, "MATCH (n) WHERE id(n) = $id SET n.x = 1", id: id)
-        id
+        s
       end)
 
+    seen = slices |> Enum.flat_map(& &1.changes) |> node_ids()
     assert length(seen) == 6
-    {:ok, %Slice{changes: again}} = Changes.since(db, before, kinds: [:node])
+    last = List.last(slices)
+    assert last.complete
+    # the watermark is the first slice's, so the change it passed is listed
+    assert last.complete_up_to == hd(slices).complete_up_to
+    {:ok, %Slice{changes: again}} = Changes.since(db, last.complete_up_to, kinds: [:node])
     assert node_ids(again) == [hd(seen)]
   end
 
-  test "a stream raises Unanswerable when the journal stops answering between slices" do
+  test "a stream ends with Unanswerable, as data, when the journal stops answering between slices" do
     db = journaled()
     {:ok, rev0} = Glider.revision(db)
     for i <- 1..6, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
 
-    e =
-      assert_raise Unanswerable, fn ->
-        db
-        |> Changes.stream(rev0, kinds: [:node], limit: 2)
-        |> Stream.with_index()
-        |> Enum.each(fn {_, i} ->
-          if i == 0 do
-            {:ok, now} = Glider.revision(db)
-            {:ok, %{released: n}} = Changes.release(db, now)
-            assert n > 0
-          end
-        end)
-      end
+    elements =
+      db
+      |> Changes.stream(rev0, kinds: [:node], limit: 2)
+      |> Stream.with_index()
+      |> Enum.map(fn {element, i} ->
+        if i == 0 do
+          {:ok, now} = Glider.revision(db)
+          {:ok, %{released: n}} = Changes.release(db, now)
+          assert n > 0
+        end
 
+        element
+      end)
+
+    assert [%Slice{complete: false}, %Unanswerable{} = e] = elements
     assert e.reason == :released and e.revision == rev0 and is_integer(e.oldest)
+  end
+
+  test "a stream stopped by a failure is carried on from the last cursor it gave" do
+    db = journaled()
+    {:ok, rev0} = Glider.revision(db)
+    for i <- 1..6, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
+    whole = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> Enum.flat_map(& &1.changes)
+
+    [first] = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> Enum.take(1)
+
+    rest =
+      db
+      |> Changes.stream(rev0, kinds: [:node], limit: 2, after: first.after)
+      |> Enum.flat_map(& &1.changes)
+
+    assert first.changes ++ rest == whole
   end
 
   test "a cursor is passed back as given and is good only for its question" do
@@ -143,29 +166,124 @@ defmodule Glider.WatermarkTest do
     assert is_binary(reason)
   end
 
-  test "an answer without a well-formed end row is an error, never a complete answer" do
-    no_column = %{columns: ["revision"], rows: [[1]], message: nil}
-    assert {:error, _} = Procedure.split_end(no_column, "x")
+  defp end_json(fields \\ %{}) do
+    base = %{
+      "answered" => true,
+      "complete" => true,
+      "next" => nil,
+      "reason" => nil,
+      "oldest" => nil,
+      "watermark" => nil,
+      "kept" => nil,
+      "revision" => nil,
+      "fresh" => nil
+    }
 
-    no_row = %{columns: ["a", "slice"], rows: [], message: nil}
-    assert {:error, _} = Procedure.split_end(no_row, "x")
+    base |> Map.merge(fields) |> Enum.reject(&(elem(&1, 1) == :drop)) |> Map.new() |> json()
+  end
 
-    not_end = %{columns: ["a", "slice"], rows: [[1, nil]], message: nil}
-    assert {:error, _} = Procedure.split_end(not_end, "x")
+  defp json(map) do
+    inner =
+      Enum.map_join(map, ",", fn {k, v} ->
+        val =
+          case v do
+            nil -> "null"
+            v when is_binary(v) -> ~s("#{v}")
+            v -> to_string(v)
+          end
 
-    unknown =
-      ~s({"answered":false,"complete":false,"next":null,"reason":"gremlins","oldest":null,"watermark":null})
+        ~s("#{k}":#{val})
+      end)
 
-    assert {:error, msg} = Procedure.split_end(%{columns: ["slice"], rows: [[unknown]]}, "x")
-    assert msg =~ "gremlins"
+    "{" <> inner <> "}"
+  end
 
-    # a slice that is neither complete nor says where to go on ends nothing
-    stuck = fn _ -> {:ok, [1], %{answered: true, complete: false, next: nil}} end
+  defp result(columns, rows), do: %{columns: columns, rows: rows, message: nil}
 
-    stream =
-      Procedure.stream(stuck, fn _ -> raise "cannot" end, &raise(Glider.Error, message: &1))
+  defp broken(r) do
+    assert {:error, msg} = Procedure.split_end(r, "x")
+    assert msg =~ "x broke the end-row contract"
+    msg
+  end
 
-    assert_raise Glider.Error, fn -> Enum.to_list(stream) end
+  test "the end-row reader accepts the nine-field contract" do
+    good = end_json(%{"kept" => "0123456789abcdef", "revision" => 7, "fresh" => "stale"})
+
+    assert {:ok, %{columns: ["id"], rows: [[1]], end: e}} =
+             Procedure.split_end(result(["id", "slice"], [[1, nil], [nil, good]]), "x")
+
+    assert %{answered: true, complete: true, kept: "0123456789abcdef", revision: 7, fresh: :stale} =
+             e
+
+    cannot = end_json(%{"answered" => false, "complete" => false, "reason" => "replaced"})
+
+    assert {:ok, %{end: %{reason: :replaced}}} =
+             Procedure.split_end(result(["slice"], [[cannot]]), "x")
+  end
+
+  test "an answer that breaks the end-row contract is an error that says how" do
+    assert broken(result(["revision"], [[1]])) =~ "no slice column"
+    assert broken(result(["a", "slice"], [])) =~ "no end row"
+    # the review's R2: two end rows
+    more = end_json(%{"complete" => false, "next" => "x"})
+
+    two =
+      result(["id", "color", "slice"], [[1, "a", nil], [nil, nil, more], [nil, nil, end_json()]])
+
+    assert broken(two) =~ "row 2 of 3 has a slice that is not null"
+    # R3: a body row whose slice is not null
+    assert broken(result(["id", "slice"], [[1, "not null"], [nil, end_json()]])) =~ "row 1"
+    assert broken(result(["a", "slice"], [[nil, 1]])) =~ "slice is not text"
+    assert broken(result(["a", "slice"], [[1, end_json()]])) =~ "own columns are not null"
+    assert broken(result(["slice"], [["[1]"]])) =~ "not a JSON object"
+    # R4: answered, not complete, no cursor
+    assert broken(result(["slice"], [[end_json(%{"complete" => false})]])) =~ "neither complete"
+    # R5: fields missing, and fields the contract has not
+    assert broken(result(["slice"], [[end_json(%{"watermark" => :drop, "kept" => :drop})]])) =~
+             "lacks"
+
+    extra = String.replace(end_json(), "}", ~s(,"later":1}))
+    assert broken(result(["slice"], [[extra]])) =~ "later"
+    # vocabularies: an unknown reason or freshness is named, never passed through
+    gremlins = end_json(%{"answered" => false, "complete" => false, "reason" => "gremlins"})
+    assert broken(result(["slice"], [[gremlins]])) =~ "gremlins"
+    assert broken(result(["slice"], [[end_json(%{"fresh" => "tepid"})]])) =~ "tepid"
+    # types
+    assert broken(result(["slice"], [[end_json(%{"complete" => "yes"})]])) =~ "complete"
+    assert broken(result(["slice"], [[end_json(%{"revision" => -1})]])) =~ "revision"
+    assert broken(result(["slice"], [[end_json(%{"kept" => "ABC"})]])) =~ "kept"
+    # combinations the documents rule out
+    assert broken(result(["slice"], [[end_json(%{"next" => "c"})]])) =~ "complete, yet a cursor"
+
+    assert broken(result(["slice"], [[end_json(%{"reason" => "stale"})]])) =~
+             "answered, with a reason"
+
+    assert broken(result(["slice"], [[end_json(%{"answered" => false, "complete" => false})]])) =~
+             "no reason"
+
+    cannot = %{"answered" => false, "reason" => "stale"}
+    assert broken(result(["slice"], [[end_json(cannot)]])) =~ "yet complete"
+
+    assert broken(
+             result(["slice"], [
+               [end_json(Map.merge(cannot, %{"complete" => false, "next" => "c"}))]
+             ])
+           ) =~
+             "yet a cursor"
+
+    with_rows = end_json(Map.put(cannot, "complete", false))
+    assert broken(result(["id", "slice"], [[1, nil], [nil, with_rows]])) =~ "with columns or rows"
+    assert broken(result(["slice"], [[end_json(%{"kept" => "0123456789abcdef"})]])) =~ "freshness"
+
+    journal = %{
+      "answered" => false,
+      "complete" => false,
+      "reason" => "cap",
+      "kept" => "0123456789abcdef",
+      "fresh" => "fresh"
+    }
+
+    assert broken(result(["slice"], [[end_json(journal)]])) =~ "journal"
   end
 
   test "nothing about a slice is read from the message" do

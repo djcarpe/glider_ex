@@ -64,10 +64,14 @@ defmodule Glider.Procedure do
   # ------------------------------------------------------------ answers in slices
   #
   # The one place that knows the end row (glider's docs/EXTENSIONS.md,
-  # "Answers in slices"): a procedure that answers a piece at a time ends its
+  # "Answers in slices"). A procedure that answers a piece at a time ends its
   # table with a `slice` column, null on every row but the last, whose value
-  # is a JSON object `answered, complete, next, reason, oldest, watermark`.
-  # Nothing here reads the message.
+  # is a JSON object with exactly nine fields: answered, complete, next,
+  # reason, oldest, watermark, kept, revision, fresh. This reader accepts
+  # exactly that contract and names whatever breaks it; nothing here reads
+  # the message.
+
+  @fields ~w(answered complete next reason oldest watermark kept revision fresh)
 
   @reasons %{
     "not_installed" => :not_installed,
@@ -77,15 +81,26 @@ defmodule Glider.Procedure do
     "cleared" => :cleared,
     "reset" => :reset,
     "ahead" => :ahead,
-    "restarting" => :restarting
+    "restarting" => :restarting,
+    "stale" => :stale,
+    "replaced" => :replaced,
+    "keep_again" => :keep_again
   }
+
+  @journal [:not_installed, :installed, :released, :cap, :cleared, :reset, :ahead, :restarting]
+
+  @freshness %{"fresh" => :fresh, "stale" => :stale, "unknown" => :unknown}
+
+  @doc false
+  # The change journal's reasons (the rest are a kept record's).
+  def journal_reasons, do: @journal
 
   @doc false
   # `call/4` for a procedure that ends with the end row: `{:ok, %{columns:,
   # rows:, end:, message:, touched:}}` with the `slice` column and the end
-  # row taken off, `end` the end row read back as a map with atom keys
-  # (`reason` an atom of the engine's fixed set). A result without a
-  # well-formed end row is an error, never a complete answer.
+  # row taken off, `end` the end row as a map with atom keys (`reason` and
+  # `fresh` atoms of the engine's fixed sets). A result that breaks the
+  # contract is `{:error, reason}` saying how, never an answer.
   def sliced(db, procedure, args, opts) do
     with {:ok, r} <- call(db, procedure, args, opts), do: split_end(r, procedure)
   end
@@ -94,100 +109,207 @@ defmodule Glider.Procedure do
   def split_end(%{columns: columns, rows: rows} = r, procedure) do
     with {:ok, own} <- own_columns(columns, procedure),
          {:ok, body, last} <- last_row(rows, procedure),
-         {:ok, end_} <- end_row(last, length(own), procedure) do
+         :ok <- body_rows(body, procedure),
+         {:ok, end_} <- end_row(last, length(own), procedure),
+         :ok <- cannot_shape(end_, own, body, procedure) do
       {:ok,
        %{
          columns: own,
-         rows: Enum.map(body, &Enum.take(&1, length(own))),
+         rows: Enum.map(body, &Enum.drop(&1, -1)),
          end: end_,
-         message: r.message,
+         message: Map.get(r, :message),
          touched: Map.get(r, :touched, 0)
        }}
     end
   end
 
+  defp broken(procedure, what), do: {:error, "#{procedure} broke the end-row contract: #{what}"}
+
   defp own_columns(columns, procedure) do
     case Enum.split(columns, -1) do
       {own, ["slice"]} -> {:ok, own}
-      _ -> {:error, "#{procedure} gave no slice column; this engine predates the end row"}
+      _ -> broken(procedure, "no slice column last (columns #{inspect(columns)})")
     end
   end
 
-  defp last_row([], procedure), do: {:error, "#{procedure} gave no end row"}
+  defp last_row([], procedure), do: broken(procedure, "no end row")
 
   defp last_row(rows, _procedure) do
     {body, [last]} = Enum.split(rows, -1)
     {:ok, body, last}
   end
 
+  defp body_rows(body, procedure) do
+    case Enum.find_index(body, &(List.last(&1) != nil)) do
+      nil -> :ok
+      i -> broken(procedure, "row #{i + 1} of #{length(body) + 1} has a slice that is not null")
+    end
+  end
+
   defp end_row(last, own, procedure) do
     {cells, [json]} = Enum.split(last, -1)
 
-    with true <- length(cells) == own and Enum.all?(cells, &is_nil/1) and is_binary(json),
-         %{"answered" => answered, "complete" => complete, "next" => next} = j
-         when is_boolean(answered) and is_boolean(complete) <- decode(json),
-         {:ok, reason} <- reason(Map.get(j, "reason")) do
+    cond do
+      length(cells) != own ->
+        broken(procedure, "the end row has #{length(cells)} cells, not #{own}")
+
+      not Enum.all?(cells, &is_nil/1) ->
+        broken(procedure, "the end row's own columns are not null")
+
+      not is_binary(json) ->
+        broken(procedure, "the end row's slice is not text: #{inspect(json)}")
+
+      true ->
+        fields(json, procedure)
+    end
+  end
+
+  defp fields(json, procedure) do
+    with {:ok, j} <- decode(json, procedure),
+         :ok <- exactly(j, procedure),
+         {:ok, e} <- typed(j, procedure),
+         :ok <- combination(e, procedure) do
+      {:ok, e}
+    end
+  end
+
+  defp decode(json, procedure) do
+    case (try do
+            :json.decode(json)
+          rescue
+            _ -> :bad
+          end) do
+      %{} = j -> {:ok, Map.new(j, fn {k, v} -> {k, if(v == :null, do: nil, else: v)} end)}
+      _ -> broken(procedure, "the end row's slice is not a JSON object: #{inspect(json)}")
+    end
+  end
+
+  defp exactly(j, procedure) do
+    case {@fields -- Map.keys(j), Map.keys(j) -- @fields} do
+      {[], []} ->
+        :ok
+
+      {[], extra} ->
+        broken(
+          procedure,
+          "the end row has fields the contract does not: #{Enum.join(extra, ", ")}"
+        )
+
+      {missing, _} ->
+        broken(procedure, "the end row lacks #{Enum.join(missing, ", ")}")
+    end
+  end
+
+  defp typed(j, procedure) do
+    with {:ok, answered} <- typed(j, "answered", &is_boolean/1, procedure),
+         {:ok, complete} <- typed(j, "complete", &is_boolean/1, procedure),
+         {:ok, next} <- typed(j, "next", &(is_nil(&1) or is_binary(&1)), procedure),
+         {:ok, oldest} <- typed(j, "oldest", &nat?/1, procedure),
+         {:ok, watermark} <- typed(j, "watermark", &nat?/1, procedure),
+         {:ok, revision} <- typed(j, "revision", &nat?/1, procedure),
+         {:ok, kept} <- typed(j, "kept", &(is_nil(&1) or &1 =~ ~r/\A[0-9a-f]{16}\z/), procedure),
+         {:ok, reason} <- vocabulary(j["reason"], @reasons, "reason", procedure),
+         {:ok, fresh} <- vocabulary(j["fresh"], @freshness, "fresh", procedure) do
       {:ok,
        %{
          answered: answered,
          complete: complete,
          next: next,
          reason: reason,
-         oldest: Map.get(j, "oldest"),
-         watermark: Map.get(j, "watermark")
+         oldest: oldest,
+         watermark: watermark,
+         kept: kept,
+         revision: revision,
+         fresh: fresh
        }}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, "#{procedure} ended with a row that is not an end row: #{inspect(last)}"}
     end
   end
 
-  # JSON null as nil (`:json` decodes it to `:null`).
-  defp decode(json) do
-    json
-    |> :json.decode()
-    |> Map.new(fn {k, v} -> {k, if(v == :null, do: nil, else: v)} end)
+  defp typed(j, field, ok?, procedure) do
+    v = Map.fetch!(j, field)
+
+    if ok?.(v),
+      do: {:ok, v},
+      else: broken(procedure, "the end row's #{field} is #{inspect(v)}")
   rescue
-    _ -> nil
+    _ -> broken(procedure, "the end row's #{field} is #{inspect(Map.get(j, field))}")
   end
 
-  defp reason(nil), do: {:ok, nil}
+  defp nat?(v), do: is_nil(v) or (is_integer(v) and v >= 0)
 
-  defp reason(name) do
-    case Map.fetch(@reasons, name) do
-      {:ok, atom} -> {:ok, atom}
-      :error -> {:error, "the engine gave a reason this binding does not know: #{inspect(name)}"}
+  defp vocabulary(nil, _table, _field, _procedure), do: {:ok, nil}
+
+  defp vocabulary(name, table, field, procedure) when is_binary(name) do
+    case Map.fetch(table, name) do
+      {:ok, atom} ->
+        {:ok, atom}
+
+      :error ->
+        broken(procedure, "the end row's #{field} #{inspect(name)} is not one this binding knows")
     end
   end
+
+  defp vocabulary(other, _table, field, procedure),
+    do: broken(procedure, "the end row's #{field} is #{inspect(other)}")
+
+  # The combinations the documents allow.
+  defp combination(%{answered: true, reason: r}, procedure) when r != nil,
+    do: broken(procedure, "answered, with a reason (#{r})")
+
+  defp combination(%{answered: false, reason: nil}, procedure),
+    do: broken(procedure, "not answered, and no reason")
+
+  defp combination(%{answered: false, complete: true}, procedure),
+    do: broken(procedure, "not answered, yet complete")
+
+  defp combination(%{answered: false, next: n}, procedure) when n != nil,
+    do: broken(procedure, "not answered, yet a cursor")
+
+  defp combination(%{answered: true, complete: true, next: n}, procedure) when n != nil,
+    do: broken(procedure, "complete, yet a cursor")
+
+  defp combination(%{answered: true, complete: false, next: nil}, procedure),
+    do: broken(procedure, "neither complete nor a cursor to go on from")
+
+  defp combination(%{kept: k, fresh: nil}, procedure) when k != nil,
+    do: broken(procedure, "a kept record without its freshness")
+
+  defp combination(%{reason: r} = e, procedure) when r in @journal and e.kept != nil,
+    do: broken(procedure, "a journal's reason (#{r}) about a kept record")
+
+  defp combination(_e, _procedure), do: :ok
+
+  # "Cannot answer" has no rows and no column but slice.
+  defp cannot_shape(%{answered: false}, own, body, procedure) when own != [] or body != [],
+    do: broken(procedure, "not answered, yet with columns or rows")
+
+  defp cannot_shape(_e, _own, _body, _procedure), do: :ok
 
   @doc false
-  # A lazy stream over slices: `fetch.(cursor)` (nil first) returns
-  # `{:ok, items, end}` or `{:error, reason}`; the stream follows the end
-  # row's `next` exactly as given, stops on `complete`, and calls
-  # `cannot.(end)` (which raises) when a slice says it cannot answer, on the
-  # first slice or any later one. A slice that is neither complete nor gives
-  # a next one is an error, never the end of the answer. `failed.(reason)`
-  # raises for any other failure.
-  def stream(fetch, cannot, failed) do
+  # Slices of one answer as a lazy stream. `fetch.(cursor)` (nil first, or
+  # the caller's `after:`) returns `{:ok, element, end}` or `{:error,
+  # reason}`; the stream emits each slice's `element`, follows the end row's
+  # `next` exactly as given and stops after the slice that says it is
+  # complete. When a slice cannot answer, `cannot.(element, end, message)` is the
+  # last element emitted (data, never a raise). `failed.(reason)` raises for
+  # an error (a budget stop, a bad argument, a broken contract).
+  def stream(start, fetch, cannot, failed) do
     Stream.resource(
-      fn -> {:next, nil} end,
+      fn -> {:next, start} end,
       fn
         :done ->
           {:halt, :done}
 
         {:next, cursor} ->
           case fetch.(cursor) do
-            {:ok, _items, %{answered: false} = end_} ->
-              cannot.(end_)
+            {:ok, element, %{answered: false} = e, message} ->
+              {[cannot.(element, e, message)], :done}
 
-            {:ok, items, %{complete: true}} ->
-              {items, :done}
+            {:ok, element, %{complete: true}, _} ->
+              {[element], :done}
 
-            {:ok, items, %{next: next}} when not is_nil(next) ->
-              {items, {:next, next}}
-
-            {:ok, _items, end_} ->
-              failed.("a slice was neither complete nor said where to go on: #{inspect(end_)}")
+            {:ok, element, %{next: next}, _} ->
+              {[element], {:next, next}}
 
             {:error, reason} ->
               failed.(reason)
@@ -195,21 +317,6 @@ defmodule Glider.Procedure do
       end,
       fn _ -> :ok end
     )
-  end
-
-  @doc false
-  # Run `fun` (several statements) so that no other process writes between
-  # them: inside the caller's transaction as it is, otherwise in a
-  # transaction of its own, which `fun`'s read-only statements leave empty.
-  def together(db, fun) do
-    if Glider.in_transaction?(db) do
-      fun.()
-    else
-      case Glider.transaction(db, fun) do
-        {:ok, result} -> result
-        {:error, _} = error -> error
-      end
-    end
   end
 
   @doc false

@@ -53,8 +53,8 @@ defmodule Glider.Changes do
   it was installed or before a `CLEAR`. Asked about a revision it cannot
   answer for, `since/3` returns `{:error, %Glider.Changes.Unanswerable{}}`
   with the engine's reason and, where there is one, the oldest revision it
-  does answer for; `stream/3` raises the same struct from whichever slice
-  meets it. Neither ever gives an empty list for it: an empty list of
+  does answer for; `stream/3` ends with the same struct as its last
+  element, from whichever slice meets it. Neither ever gives an empty list for it: an empty list of
   changes always means nothing changed.
 
   ## Inside a transaction
@@ -199,86 +199,108 @@ defmodule Glider.Changes do
   end
 
   defp answer(%{end: %{answered: false} = e, message: message}, revision) do
-    {:error,
-     %Unanswerable{revision: revision, reason: e.reason, oldest: e.oldest, message: message}}
+    if e.reason in Procedure.journal_reasons() do
+      {:error,
+       %Unanswerable{revision: revision, reason: e.reason, oldest: e.oldest, message: message}}
+    else
+      {:error, "changes.since gave a reason that is not the journal's: #{e.reason}"}
+    end
   end
 
-  defp answer(%{rows: rows, end: e}, _revision) do
-    changes =
-      Enum.map(rows, fn [rev, kind, id, change] ->
-        %Change{revision: rev, kind: kind(kind), id: id, change: change(change)}
-      end)
+  defp answer(%{end: %{watermark: w}}, _revision) when not is_integer(w),
+    do: {:error, "changes.since broke the end-row contract: an answer without a watermark"}
 
-    {:ok,
-     %Slice{
-       changes: changes,
-       complete: e.complete,
-       after: if(e.complete, do: nil, else: e.next),
-       complete_up_to: e.watermark
-     }}
+  defp answer(%{rows: rows, end: e}, _revision) do
+    with {:ok, changes} <- changes(rows) do
+      {:ok,
+       %Slice{
+         changes: changes,
+         complete: e.complete,
+         after: e.next,
+         complete_up_to: e.watermark
+       }}
+    end
+  end
+
+  defp changes(rows) do
+    Enum.reduce_while(rows, {:ok, []}, fn row, {:ok, acc} ->
+      with [rev, kind, id, change] when is_integer(rev) and is_integer(id) <- row,
+           {:ok, kind} <- kind(kind),
+           {:ok, change} <- change(change) do
+        {:cont, {:ok, [%Change{revision: rev, kind: kind, id: id, change: change} | acc]}}
+      else
+        _ ->
+          {:halt, {:error, "changes.since gave a row this binding cannot read: #{inspect(row)}"}}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
   end
 
   @doc """
-  The changes after `revision` as a stream of `Glider.Changes.Change`,
-  fetched a slice at a time (`:limit` changes a slice) only as the stream
-  is consumed. Each slice continues from the cursor the previous one's end
-  row gave, passed back as given, and the stream ends on the slice that
-  says it is complete. The handle is free between slices.
+  The changes after `revision` as a lazy stream of `Glider.Changes.Slice`s,
+  fetched one at a time only as the stream is consumed. Each slice
+  continues from the cursor the previous one's end row gave, passed back
+  as given, and the stream ends after the slice that says it is complete.
+  The handle is free between slices.
+
+  When the journal cannot answer, on the first slice or a later one (a
+  `release/3` or the cap between two slices), the stream's last element is
+  a `Glider.Changes.Unanswerable` (data, not raised), so a stream that ends
+  with a `Slice{complete: true}` is the whole answer and one that ends with
+  an `Unanswerable` is not. A failure (a budget stop, a bad argument)
+  raises `Glider.Error`; to carry on after one, start a stream again with
+  `after:` set to the last slice's `after`.
 
   The cursor carries the first slice's watermark, so a change committed
-  between two slices to an id already passed is not lost: it is listed by
-  the next `since/3` from the watermark (`since/3` with `limit:` gives you
-  the last slice's `complete_up_to`; with the stream, read
-  `Glider.revision/2` before it starts and ask from that).
+  between two slices to an id already passed is not lost: the last slice's
+  `complete_up_to` is that watermark, and the next question from it lists
+  the change.
 
-  Takes the options of `since/3` except `:after`. Raises
-  `Glider.Changes.Unanswerable` when the journal cannot answer, whether on
-  the first slice or on a later one (a `release/3` or the cap between two
-  slices), never ending as if the answer were complete; and
-  `Glider.Error` on any other failure. Inside a transaction it answers as
-  `since/3` does.
+  Takes the options of `since/3`; `:after` starts from a cursor a slice
+  gave. Inside a transaction it answers as `since/3` does.
 
       db
       |> Glider.Changes.stream(rev, kinds: [:node])
-      |> Stream.filter(&(&1.change == :put))
-      |> Stream.map(& &1.id)
-      |> Enum.chunk_every(100)
-      |> Enum.each(&reembed(db, &1))
+      |> Enum.each(fn
+        %Glider.Changes.Slice{changes: changes} -> reembed(db, changes)
+        %Glider.Changes.Unanswerable{} -> rebuild_everything()
+      end)
   """
   @spec stream(Glider.db(), non_neg_integer(), keyword()) :: Enumerable.t()
   def stream(db, revision, opts \\ []) when is_integer(revision) and revision >= 0 do
-    if Keyword.has_key?(opts, :after) do
-      raise ArgumentError, "Glider.Changes.stream/3 takes no :after; it pages itself"
-    end
+    {args, budget} =
+      case Procedure.split(opts, [:kinds, :limit, :after], "Glider.Changes.stream/3") do
+        {:ok, args, budget} -> {args, budget}
+        {:error, reason} -> raise ArgumentError, reason
+      end
 
-    with {:error, reason} <-
-           Procedure.split(opts, [:kinds, :limit], "Glider.Changes.stream/3"),
+    with {:error, reason} <- Procedure.positive(Keyword.get(args, :limit), "limit:"),
          do: raise(ArgumentError, reason)
 
+    {start, args} = Keyword.pop(args, :after)
+
     Procedure.stream(
+      start,
       fn cursor ->
-        with {:ok, args, budget} <-
-               Procedure.split(Keyword.put(opts, :after, cursor), [:kinds, :limit, :after], ""),
-             :ok <- Procedure.positive(Keyword.get(args, :limit), "limit:"),
-             {:ok, a} <-
+        with {:ok, a} <-
                Procedure.sliced(
                  db,
                  "changes.since",
-                 [revision: revision] ++ args,
+                 [revision: revision, after: cursor] ++ args,
                  [max_rows: @max_rows, probe: true] ++ budget
                ) do
           case answer(a, revision) do
-            {:ok, slice} -> {:ok, slice.changes, a.end}
-            {:error, _} -> {:ok, [], a.end |> Map.put(:message, a.message)}
+            {:ok, slice} -> {:ok, slice, a.end, a.message}
+            {:error, %Unanswerable{}} -> {:ok, nil, a.end, a.message}
+            {:error, _} = error -> error
           end
         end
       end,
-      fn e ->
-        raise Unanswerable,
-          revision: revision,
-          reason: e.reason,
-          oldest: e.oldest,
-          message: Map.get(e, :message)
+      fn _element, e, message ->
+        %Unanswerable{revision: revision, reason: e.reason, oldest: e.oldest, message: message}
       end,
       fn reason -> raise Glider.Error, message: reason, query: "changes.since" end
     )
@@ -315,18 +337,26 @@ defmodule Glider.Changes do
   @doc """
   Forget the changes at or below `below`, raising the oldest revision the
   journal answers for to it. With `limit: n`, forget at most `n` entries in
-  this call; `more: true` says it stopped at that limit, so call again
-  (the next call may find nothing left to forget).
+  this call. The engine's row says how many it forgot (`released`),
+  whether entries at or below `below` are left because `limit:` stopped it
+  (`more`), and the oldest revision the journal now answers for (`oldest`;
+  `nil` when that is a position of the open transaction).
 
-      {:ok, %{released: 1200, more: false}} = Glider.Changes.release(db, rev)
+      {:ok, %{released: 1200, more: false, oldest: ^rev}} = Glider.Changes.release(db, rev)
   """
   @spec release(Glider.db(), non_neg_integer(), keyword()) ::
-          {:ok, %{released: non_neg_integer(), more: boolean()}} | {:error, String.t()}
+          {:ok, %{released: non_neg_integer(), more: boolean(), oldest: non_neg_integer() | nil}}
+          | {:error, String.t()}
   def release(db, below, opts \\ []) when is_integer(below) and below >= 0 do
     with {:ok, args, budget} <- Procedure.split(opts, [:limit], "Glider.Changes.release/3"),
          {:ok, r} <- Procedure.call(db, "changes.release", [below: below] ++ args, budget) do
-      limit = Keyword.get(args, :limit)
-      {:ok, %{released: r.touched, more: is_integer(limit) and r.touched >= limit}}
+      case {r.columns, r.rows} do
+        {["released", "more", "oldest"], [[released, more, oldest]]} ->
+          {:ok, %{released: released, more: more, oldest: oldest}}
+
+        _ ->
+          {:error, "changes.release gave no row of released, more and oldest"}
+      end
     end
   end
 
@@ -349,12 +379,14 @@ defmodule Glider.Changes do
   # ------------------------------------------------------------------ private
 
   # Fixed vocabularies of the engine: mapped by table, never String.to_atom.
-  defp kind("node"), do: :node
-  defp kind("edge"), do: :edge
-  defp kind("adjacency"), do: :adjacency
+  defp kind("node"), do: {:ok, :node}
+  defp kind("edge"), do: {:ok, :edge}
+  defp kind("adjacency"), do: {:ok, :adjacency}
+  defp kind(_), do: :error
 
-  defp change("put"), do: :put
-  defp change("drop"), do: :drop
+  defp change("put"), do: {:ok, :put}
+  defp change("drop"), do: {:ok, :drop}
+  defp change(_), do: :error
 
   defp why("installed"), do: :installed
   defp why("released"), do: :released

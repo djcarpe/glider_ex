@@ -152,10 +152,14 @@ defmodule Glider.ChangesTest do
       stream = Changes.stream(db, rev, limit: 2)
       # nothing runs until it is consumed: a write now is still seen
       Glider.run!(db, "CREATE (:Late)")
-      all = Enum.to_list(stream)
+      slices = Enum.to_list(stream)
+      assert Enum.all?(slices, &match?(%Slice{}, &1))
+      assert %Slice{complete: true} = List.last(slices)
+      all = Enum.flat_map(slices, & &1.changes)
       assert Enum.take(all, 5) == whole
       assert length(all) == 6
-      assert Enum.take(stream, 1) == [hd(whole)]
+      assert [%Slice{changes: [first | _]}] = Enum.take(stream, 1)
+      assert first == hd(whole)
     end
   end
 
@@ -182,13 +186,13 @@ defmodule Glider.ChangesTest do
       assert {:ok, %Slice{}} = Changes.since(db, oldest)
     end
 
-    test "the stream raises the same error when it is first run, never yielding an empty list" do
+    test "the stream ends with the same struct, as data, never as an empty stream" do
       db = journaled()
       stream = Changes.stream(db, 0)
-      e = assert_raise Unanswerable, fn -> Enum.to_list(stream) end
-      assert e.reason == :installed and is_integer(e.oldest)
-      assert_raise Unanswerable, fn -> Enum.count(stream) end
-      assert_raise Unanswerable, fn -> Enum.take(stream, 1) end
+      assert [%Unanswerable{reason: :installed, oldest: oldest}] = Enum.to_list(stream)
+      assert is_integer(oldest)
+      assert Enum.count(stream) == 1
+      assert [%Unanswerable{}] = Enum.take(stream, 1)
     end
 
     test "after release: the floor rises and says why" do
@@ -256,8 +260,12 @@ defmodule Glider.ChangesTest do
       for i <- 1..5, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
       {:ok, rev} = Glider.revision(db)
       assert {:ok, %{released: 2, more: true}} = Changes.release(db, rev, limit: 2)
-      assert {:ok, %{released: 3, more: false}} = Changes.release(db, rev)
+      assert {:ok, %{released: 3, more: false, oldest: ^rev}} = Changes.release(db, rev)
       assert {:ok, %Status{entries: 0, oldest: ^rev}} = Changes.status(db)
+      # exactly at the limit with nothing left: the engine says no more
+      Glider.run!(db, "CREATE (:One)")
+      {:ok, rev2} = Glider.revision(db)
+      assert {:ok, %{released: 1, more: false}} = Changes.release(db, rev2, limit: 1)
     end
 
     test "cap lowers the bound and forgets at once; install with cap: sets it from the start" do
@@ -287,7 +295,8 @@ defmodule Glider.ChangesTest do
                Changes.install(db, entries: 64)
 
       assert {:error, "Glider.Changes.status/2 has no option :x"} = Changes.status(db, x: 1)
-      assert_raise ArgumentError, fn -> Changes.stream(db, 0, after: "node:1") end
+      assert_raise ArgumentError, fn -> Changes.stream(db, 0, bogus: 1) end
+      assert_raise ArgumentError, fn -> Changes.stream(db, 0, limit: 0) end
     end
   end
 end
