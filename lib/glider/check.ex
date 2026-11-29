@@ -145,9 +145,10 @@ defmodule Glider.Check do
   that one state, or raises: `Glider.Moved` if the database moved after
   the first slice (any committed write; see `Glider.Moved` for the ways to
   an answer on a busy database: here, run it inside `Glider.transaction/2`,
-  on a handle with few concurrent users: with about as many other
-  processes on the handle as dirty I/O schedulers, that stalls for 60 s and
-  their calls time out),
+  only on a handle that no more than a few other processes use: once about
+  as many other processes use it as there are dirty CPU schedulers
+  (`:erlang.system_info(:dirty_cpu_schedulers)`), the handle stalls for as
+  long as they keep calling, each call timing out after 60 s),
   `Glider.Error` on a failure (a budget stop). With `partial: true` it
   gives every report whatever the database does, each saying
   `fresh: :stale` once it moved, and a run stopped by a failure can be

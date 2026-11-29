@@ -119,29 +119,36 @@ defmodule Glider.ReviewX2Pass4Test do
 
   # ------------------- 1: the transaction route's cliff, a known limit
 
-  # Documents a known limit of the handle (many processes queued while a
-  # transaction is open fill the dirty I/O schedulers), which the
-  # documents of Glider.Moved, Glider.Check.stream/2 and the README state.
-  # The slice that removes the limit turns this test around.
+  # Documents a known limit of the handle, stated in Glider.Moved,
+  # Glider.Check.stream/2 and the README: once about as many other
+  # processes use the handle as there are dirty CPU schedulers, a
+  # transaction stalls for as long as they keep calling, each waiting call
+  # timing out after 60 s. The slice that removes the limit turns this test
+  # around.
   @tag :known_limit
-  @tag timeout: 600_000
-  test "known limit: the transaction route stalls for 60 s with many processes on the handle" do
+  @tag timeout: 900_000
+  test "known limit: with that many retrying callers, the transaction route stalls past one timeout" do
     {:ok, db} = Glider.open()
     :ok = Structure.install(db)
     for i <- 1..500, do: Glider.run!(db, "CREATE (:A {i: $i})-[:H]->(:B {i: $i})", i: i)
     test = self()
-    others = :erlang.system_info(:dirty_io_schedulers) + 2
+    others = :erlang.system_info(:dirty_cpu_schedulers) + 2
+    # each reader retries after a failure, up to this many, so the test ends
+    retries = 2
 
     readers =
       for _ <- 1..others do
-        # each reads in a loop until its first failure, as the review's did
         spawn(fn ->
-          try do
-            Stream.repeatedly(fn -> Glider.all(db, "MATCH (n:A) RETURN count(n)") end)
-            |> Stream.run()
-          rescue
-            e in Glider.Error -> send(test, {:failed, e.message})
-          end
+          Enum.reduce_while(Stream.cycle([:read]), 0, fn _, failed ->
+            try do
+              Glider.all(db, "MATCH (n:A) RETURN count(n)")
+              {:cont, failed}
+            rescue
+              e in Glider.Error ->
+                send(test, {:failed, e.message})
+                if failed + 1 < retries, do: {:cont, failed + 1}, else: {:halt, :done}
+            end
+          end)
         end)
       end
 
@@ -157,9 +164,22 @@ defmodule Glider.ReviewX2Pass4Test do
 
     Enum.each(readers, &Process.exit(&1, :kill))
 
-    # the answer is right, but it took the 60 s wait, and others failed
+    # the answer is right, but the stall outlasted one 60 s timeout because
+    # the callers came back, and their calls timed out
     assert {:ok, 1000} = r
-    assert us > 30_000_000, "#{div(us, 1000)} ms: the limit may be gone; turn this test around"
-    assert_received {:failed, "timed out waiting for another process's transaction"}
+    assert us > 90_000_000, "#{div(us, 1000)} ms: the limit may be gone; turn this test around"
+
+    failures =
+      Stream.repeatedly(fn ->
+        receive do
+          {:failed, m} -> m
+        after
+          0 -> nil
+        end
+      end)
+      |> Enum.take_while(& &1)
+
+    assert length(failures) > others
+    assert Enum.all?(failures, &(&1 == "timed out waiting for another process's transaction"))
   end
 end

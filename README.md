@@ -253,14 +253,20 @@ read, or a rolled-back transaction), so on a database written all the time
 an answer of several slices read from the graph will move. The ways to one
 state, in order: keep the answer (`colors(store:)`) and read the kept
 record, whose rows are one keeping however the graph moves; on a handle
-with few concurrent users, read it inside `Glider.transaction/2`, which
-makes every other user of the handle wait until it ends; or accept a mixed
-answer by name (`Glider.Moved` has the examples). The transaction route
-has a cliff: with about as many other processes on the handle as the BEAM
-has dirty I/O schedulers (10 by default) or more, the waiters take all of
-them, everything stalls for 60 s and their calls fail with "timed out
-waiting for another process's transaction" (a known limit of the handle,
-with its own fix to come).
+that no more than a few other processes use, read it inside
+`Glider.transaction/2`, which makes every other user of the handle wait
+until it ends; or accept a mixed answer by name (`Glider.Moved` has the
+examples). The transaction route has a cliff. Statements, the
+transaction's own included, run on the BEAM's dirty CPU schedulers
+(`:erlang.system_info(:dirty_cpu_schedulers)`, one per core by default),
+and a process calling the handle while the transaction is open holds one
+while it waits. Once about that many other processes use the handle (a
+handful on a small machine), they hold them all and nothing moves: each
+waiting call fails after 60 s with "timed out waiting for another
+process's transaction", and callers that retry keep the stall going for as
+long as they keep coming, with no fixed end. Do not use this route on a
+handle that more than a few other processes use (a known limit of the
+handle, with its own fix to come).
 
 An answer that reads a kept record and the graph together (a dictionary's
 instances, reads with `identity:`) whose record is not fresh cannot be

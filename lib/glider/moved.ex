@@ -43,20 +43,22 @@ defmodule Glider.Moved do
        is read as kept rows alone. A dictionary's instances, and anything
        read with `identity:`, are worked out from the graph at each slice,
        and `Glider.Check.run/2` and paths cannot be kept: use route 2.
-    2. **Read it inside a transaction**, on a handle with few concurrent
-       users. `Glider.transaction/2` holds the handle for the whole
-       answer, so no other process writes until it ends. Inside a transaction no other process can use the handle until it
-       ends, and each one that tries waits on a dirty I/O scheduler: on a
-       handle used by about as many other processes as the BEAM has dirty
-       I/O schedulers (`:erlang.system_info(:dirty_io_schedulers)`, 10 by
-       default) or more, the waiters take every one of them, the
-       transaction itself cannot run its next statement, and everything
-       stalls for 60 s, after which waiting calls fail with "timed out
-       waiting for another process's transaction" (with 12 other
-       processes reading, a 1,000-row answer took 60 s; with 4, 29 ms).
-       This route is for handles with few concurrent users. (A known
-       limit of the handle, older than these functions, with its own fix
-       to come.)
+    2. **Read it inside a transaction**, only on a handle that no more
+       than a few other processes use. `Glider.transaction/2` holds the
+       handle for the whole answer, so no other process writes until it
+       ends. Statements, the transaction's own included, run on the BEAM's
+       dirty CPU schedulers (`:erlang.system_info(:dirty_cpu_schedulers)`
+       says how many: one per core by default), and a process that calls
+       the handle while the transaction is open holds one of them while it
+       waits. Once about that many other processes are using the handle (a
+       handful on a small machine), they hold all of them, the transaction
+       cannot run its next statement, and nothing moves: each waiting call
+       fails after 60 s with "timed out waiting for another process's
+       transaction", and callers that retry keep the stall going for as
+       long as they keep coming; it has no fixed end. Do not use this route
+       on a handle that more than a few other processes use. (A known limit
+       of the handle, older than these functions, with its own fix to
+       come.)
 
 
 
@@ -83,9 +85,10 @@ defmodule Glider.Moved do
     "#{p}: the database moved after this answer's first slice (at revision #{r}): any " <>
       "committed write counts, other kept records included, so its slices would describe " <>
       "two states. To get one state: keep the answer (store:) and read the kept record; " <>
-      "or, on a handle with few concurrent users, read it inside Glider.transaction/2 (with " <>
-      "about as many other processes on the handle as dirty I/O schedulers, it stalls for " <>
-      "60 s and their calls time out); " <>
+      "or, only on a handle that no more than a few other processes use, read it inside " <>
+      "Glider.transaction/2 (once about as many other processes use the handle as there are " <>
+      "dirty CPU schedulers, it stalls for as long as they keep calling, each call timing out " <>
+      "after 60 s); " <>
       "or accept a mixed answer with mixed: true (partial: true for a stream)"
   end
 end
