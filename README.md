@@ -243,7 +243,10 @@ kept record, the graph now, or both.
 A partial or mixed answer is given only when asked for by name:
 `partial: true` on a stream yields the slices themselves (with `after`,
 `kept`, `revision`, `fresh`) and ends with the struct as its last element;
-`mixed: true` on a call continued with `after:` accepts a slice of a
+`mixed: true` on a call continued with `after:` (for answers keyed by an
+id: `colors`, `paths` of chains, `expand` of a template, `check.run`; over
+a list worked out at each call the engine refuses a continuation after a
+change itself, reason `moved`, given as `Glider.Moved`) accepts a slice of a
 database that moved since the first. To carry on after a failure, start a
 `partial: true` stream with `after:` set to the last slice's `after`.
 
@@ -519,6 +522,12 @@ Waiting for a handle (since the derived-data branch at `d5f6bce`):
   A memory database's replication pass runs on a thread of its own.
 - A statement's `:max_millis` starts when the statement starts, not when
   the call was made.
+- With glider at 4a4dec1, continuing a list worked out from the graph at
+  each call (`Glider.Structure.templates/2` in every form, `classes/2`,
+  `paths/2` of patterns, `plan/2`'s candidates, `expand/3` of a chain)
+  after the graph changed is `{:error, %Glider.Moved{}}` (the engine's
+  reason `moved`), `mixed: true` or not; a `partial: true` stream ends with
+  it. It used to answer, sometimes with an empty slice called complete.
 - `Glider.Health` gains `waiting`, the number of processes in the handle's
   line.
 
@@ -549,8 +558,10 @@ From the release (`71b76d2`, before the derived-data work). `Glider.Changes`,
   `health/2` saw it first.
 - A process killed while it waits to begin a transaction no longer leaves
   the handle owned by a dead process.
-- Requires glider at a05fd7b or later: an older engine's end row has six
-  fields and is refused as breaking the contract.
+- Requires glider at 4a4dec1 or later: an older engine's end row has six
+  fields and is refused as breaking the contract, and an engine that knows
+  no `moved` answers a continuation of a list worked out at each call over
+  a changed graph instead of refusing it.
 
 From the derived-data branch as first reviewed (`3f31061`), for code
 already written against it:

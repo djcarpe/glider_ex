@@ -4,7 +4,11 @@ defmodule Glider.Moved do
   continued as an answer about one state: the database moved after its
   first slice, so its slices would describe two states.
 
-  It comes from answers computed in the call (`Glider.Check.run/2`, and
+  It comes from the engine itself (its reason `moved`) when a
+  continuation of a list worked out from the graph at each call
+  (`templates/2` in every form, `classes/2`, `paths/2` of patterns,
+  `plan/2`'s candidates, `expand/3` of a chain) finds the graph changed;
+  and from this library for other answers computed in the call (`Glider.Check.run/2`, and
   `Glider.Structure`'s colours, classes, templates, paths, plan and expand
   without a kept record), and from a stream of an answer that reads a kept
   record and the graph together (`templates/2`, `expand/3` and `plan/2`
@@ -63,7 +67,16 @@ defmodule Glider.Moved do
 
     3. **Accept a mixed answer by name**: `mixed: true` on a call continued
        with `after:`, or `partial: true` on a stream, whose slices then say
-       `fresh: :stale`.
+       `fresh: :stale`. This can give a mixed answer only for
+       `colors/2`, `paths(kind: :chains)`, `expand/3` of a template and
+       `Glider.Check.run/2` (answers keyed by an id, which go on across a
+       change). Over a list worked out from the graph at each call
+       (`templates/2` in every form, `classes/2`, `paths/2` of patterns,
+       `plan/2`'s candidates, `expand/3` of a chain) the engine itself
+       refuses a continuation after a change (its reason `moved`, which
+       this library gives as `Glider.Moved` whatever `mixed:` says): the
+       place a cursor names cannot be found again in another list (a partial stream ends with the `Glider.Moved`).
+       For those, ask in one slice (a larger `limit:`) or use route 2.
 
     * `procedure` - the engine procedure.
     * `revision` - the committed revision at the answer's first slice (or
