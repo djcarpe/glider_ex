@@ -3,7 +3,7 @@ defmodule Glider.ReviewX1Test do
   # assert the fixed behaviour.
   use ExUnit.Case, async: true
 
-  alias Glider.Changes.{InTransaction, Slice, Unanswerable}
+  alias Glider.Changes.Unanswerable
 
   defp count(db) do
     {:ok, %{"nodes" => n}} = Glider.stats(db)
@@ -11,38 +11,12 @@ defmodule Glider.ReviewX1Test do
   end
 
   # ---------------------------------------------- 1: watermarks are committed
+  #
+  # Since the engine reads the committed journal inside a transaction, since/3
+  # answers there again (the InTransaction refusal is gone); the losses are
+  # shown not to happen in test/watermark_test.exs.
 
-  @tag :tmp_dir
-  test "a watermark read inside a transaction that rolls back cannot hide committed changes",
-       %{tmp_dir: dir} do
-    {:ok, db} = Glider.open(Path.join(dir, "p.gldb"))
-    :ok = Glider.Changes.install(db)
-    Glider.run!(db, "CREATE (:Seed)")
-    {:ok, rev0} = Glider.revision(db)
-
-    {:error, :undo} =
-      Glider.transaction(db, fn ->
-        for i <- 1..20, do: Glider.run!(db, "CREATE (:Pending {i: $i})", i: i)
-        # refused before reaching the engine, and the transaction is untouched
-        assert {:error, %InTransaction{}} = Glider.Changes.since(db, rev0)
-        assert_raise InTransaction, fn -> Enum.to_list(Glider.Changes.stream(db, rev0)) end
-        assert {:ok, 1} = Glider.run(db, "CREATE (:StillWritable)")
-        Glider.rollback(db, :undo)
-      end)
-
-    # outside: the watermark is the committed revision
-    {:ok, %Slice{complete_up_to: kept}} = Glider.Changes.since(db, rev0)
-    {:ok, rev_after} = Glider.revision(db)
-    assert kept == rev_after
-
-    for i <- 1..40, do: Glider.run!(db, "CREATE (:Later {i: $i})", i: i)
-    {:ok, now} = Glider.revision(db)
-    {:ok, %Slice{changes: changes, complete_up_to: up_to}} = Glider.Changes.since(db, kept)
-    assert up_to <= now
-    assert length(Enum.filter(changes, &(&1.kind == :node))) == 40
-  end
-
-  test "a refused since inside a transaction leaves it to commit" do
+  test "a question that cannot be answered inside a transaction leaves it to commit" do
     {:ok, db} = Glider.open()
     :ok = Glider.Changes.install(db)
     Glider.run!(db, "CREATE (:A)")
@@ -54,11 +28,11 @@ defmodule Glider.ReviewX1Test do
         Glider.Changes.since(db, rev + 1_000_000)
       end)
 
-    assert {:ok, {:error, %InTransaction{}}} = tx
+    assert {:ok, {:error, %Unanswerable{reason: :ahead}}} = tx
     assert count(db) == 2
   end
 
-  test "an Unanswerable outside a transaction always carries oldest unless restarting" do
+  test "an Unanswerable carries the oldest answerable revision where the engine names one" do
     {:ok, db} = Glider.open()
     Glider.run!(db, "CREATE (:A)")
     :ok = Glider.Changes.install(db)
@@ -67,7 +41,7 @@ defmodule Glider.ReviewX1Test do
     assert {:error, %Unanswerable{reason: :ahead, oldest: o1}} =
              Glider.Changes.since(db, rev + 1_000_000)
 
-    assert {:error, %Unanswerable{reason: :below_oldest, oldest: o2}} =
+    assert {:error, %Unanswerable{reason: :installed, oldest: o2}} =
              Glider.Changes.since(db, 0)
 
     assert is_integer(o1) and is_integer(o2)
@@ -325,18 +299,18 @@ defmodule Glider.ReviewX1Test do
   end
 
   @tag :tmp_dir
-  test "self-committing calls inside a transaction are refused and commit nothing", %{
+  test "self-committing calls inside a transaction are refused, saying why and what to do", %{
     tmp_dir: dir
   } do
     line = ~s({"type":"node","id":1,"labels":["J"],"props":{}})
     jl = Path.join(dir, "in.jsonl")
     File.write!(jl, line <> "\n")
 
+    # refused before anything is sent: the transaction carries on and commits
     ops = [
       import_jsonl: fn db -> Glider.import_jsonl(db, line) end,
       import_file: fn db -> Glider.import_file(db, jl) end,
-      write_batch: fn db -> Glider.write_batch(db, [{"CREATE (:W)", %{}}]) end,
-      compact: fn db -> Glider.run(db, "COMPACT") end
+      write_batch: fn db -> Glider.write_batch(db, [{"CREATE (:W)", %{}}]) end
     ]
 
     for {name, op} <- ops do
@@ -346,14 +320,110 @@ defmodule Glider.ReviewX1Test do
         Glider.transaction(db, fn ->
           Glider.run!(db, "CREATE (:Before)")
           assert {:error, reason} = op.(db)
-          assert reason =~ "commits on its own" or reason =~ "cannot join", "#{name}: #{reason}"
+          assert reason =~ "commits on its own", "#{name}: #{reason}"
+          assert reason =~ "run it before the transaction begins or after it returns"
           :done
         end)
 
-      assert {:error, _} = tx
-      assert count(db) == 0, "#{name} committed"
+      assert {:ok, :done} = tx
+      assert count(db) == 1, "#{name}: the transaction's own write"
       Glider.close(db)
     end
+
+    # a statement that fails ends the transaction: nothing is committed, and
+    # transaction/2 says so with the first failure
+    {:ok, db} = Glider.open(Path.join(dir, "failed.gldb"))
+
+    tx =
+      Glider.transaction(db, fn ->
+        Glider.run!(db, "CREATE (:Before)")
+        assert {:error, reason} = Glider.run(db, "MATCH ((")
+        assert {:error, later} = Glider.run(db, "CREATE (:After)")
+        assert later =~ "aborted by an earlier error (#{reason})"
+        :done
+      end)
+
+    assert {:error, "nothing was committed: " <> _} = tx
+    assert count(db) == 0
+  end
+
+  test "a statement stopped by its budget after writing spends the transaction" do
+    {:ok, db} = Glider.open()
+    :ok = Glider.Structure.install(db)
+    for i <- 1..200, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
+
+    tx =
+      Glider.transaction(db, fn ->
+        Glider.run!(db, "CREATE (:Mine)")
+
+        assert {:error, "statement stopped: " <> _} =
+                 Glider.Structure.colors(db, store: "k", max_steps: 10)
+
+        :done
+      end)
+
+    assert {:error, "nothing was committed: " <> _} = tx
+    assert count(db) == 200
+    assert {:ok, []} = Glider.Structure.stored(db)
+
+    # a stopped read leaves the transaction to commit
+    {:ok, _} = Glider.Structure.colors(db, store: "k")
+
+    assert {:ok, :done} =
+             Glider.transaction(db, fn ->
+               Glider.run!(db, "CREATE (:Mine)")
+
+               assert {:error, "statement stopped: " <> _} =
+                        Glider.Structure.read(db, "k", max_steps: 2)
+
+               :done
+             end)
+
+    assert count(db) == 201
+  end
+
+  # ------------------------------------------------- lows left by the review
+
+  test "revision/2 and generation/2 refuse an option they do not document, by name" do
+    {:ok, db} = Glider.open()
+    assert {:error, "Glider.revision/2 has no option :probe"} = Glider.revision(db, probe: true)
+
+    assert {:error, "Glider.generation/2 has no option :probe"} =
+             Glider.generation(db, probe: true)
+
+    assert {:ok, _} = Glider.revision(db, max_steps: 100)
+  end
+
+  @tag :tmp_dir
+  test "stats reports a recorded read error the same whether or not health ran first",
+       %{tmp_dir: dir} do
+    path = damaged(dir)
+    assert path
+
+    seen =
+      for health_first <- [false, true] do
+        {:ok, db} = Glider.open(path)
+        _ = Glider.export_jsonl(db)
+
+        reported =
+          if health_first do
+            {:ok, %Glider.Health{read_error: e}} = Glider.health(db)
+            e
+          end
+
+        {:ok, %{"integrity_error" => error}} = Glider.stats(db)
+        assert reported in [nil, error]
+        # left in place: stats again, and the next statement still fails with it
+        {:ok, %{"integrity_error" => ^error}} = Glider.stats(db)
+
+        assert {:error, "database image is damaged: " <> _} =
+                 Glider.query(db, "MATCH (n) RETURN n")
+
+        Glider.close(db)
+        error
+      end
+
+    assert [same, same] = seen
   end
 
   def forward(_event, _measurements, %{db: db} = meta, {test, db}), do: send(test, {:stop, meta})

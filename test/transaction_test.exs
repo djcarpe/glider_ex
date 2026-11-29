@@ -25,27 +25,25 @@ defmodule Glider.TransactionTest do
   end
 
   @tag :tmp_dir
-  test "on a file too, and a later commit commits nothing", %{tmp_dir: dir} do
+  test "on a file too, COMPACT is refused before anything is sent, and the transaction commits",
+       %{tmp_dir: dir} do
     {:ok, db} = Glider.open(Path.join(dir, "tx.gldb"))
-    {:ok, rev} = Glider.revision(db)
 
-    assert {:error, reason} =
+    assert {:ok, :done} =
              Glider.transaction(db, fn ->
                Glider.run!(db, "CREATE (:Pending)")
-               {:error, _} = Glider.run(db, "COMPACT")
-               Glider.run(db, "CREATE (:After)")
+               {:error, "COMPACT commits on its own" <> _} = Glider.run(db, "COMPACT")
+               Glider.run!(db, "CREATE (:After)")
                :done
              end)
 
-    assert reason =~ "rolled back"
-    assert count(db) == 0
-    assert {:ok, ^rev} = Glider.revision(db)
+    assert count(db) == 2
   end
 
-  test "an import or a batch inside a transaction is refused and commits nothing" do
+  test "an import or a batch inside a transaction is refused, and the transaction carries on" do
     {:ok, db} = Glider.open()
 
-    assert {:error, _} =
+    assert {:ok, :done} =
              Glider.transaction(db, fn ->
                Glider.run!(db, "CREATE (:Pending)")
 
@@ -59,14 +57,16 @@ defmodule Glider.TransactionTest do
                :done
              end)
 
-    assert {:error, _} =
+    assert {:ok, :done} =
              Glider.transaction(db, fn ->
                Glider.run!(db, "CREATE (:Pending)")
-               assert {:error, _} = Glider.write_batch(db, [{"CREATE (:B)", %{}}])
+               assert {:error, reason} = Glider.write_batch(db, [{"CREATE (:B)", %{}}])
+               assert reason =~ "run it before the transaction begins or after it returns"
                :done
              end)
 
-    assert count(db) == 0
+    # the transactions' own writes, and nothing imported or batched
+    assert count(db) == 2
   end
 
   @tag :tmp_dir
@@ -75,14 +75,17 @@ defmodule Glider.TransactionTest do
     File.write!(path, ~s({"type":"node","id":1,"labels":["J"],"props":{}}\n))
     {:ok, db} = Glider.open()
 
-    assert {:error, _} =
+    assert {:ok, :done} =
              Glider.transaction(db, fn ->
                Glider.run!(db, "CREATE (:Pending)")
-               assert {:error, _} = Glider.import_file(db, path)
+
+               assert {:error, "Glider.import_file/3 commits on its own" <> _} =
+                        Glider.import_file(db, path)
+
                :done
              end)
 
-    assert count(db) == 0
+    assert count(db) == 1
     assert {:ok, %{nodes: 1}} = Glider.import_file(db, path)
   end
 

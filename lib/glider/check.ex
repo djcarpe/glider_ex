@@ -38,19 +38,23 @@ defmodule Glider.Check do
   ## Slices
 
   `:limit` caps the records one call looks at, and a call also stops at
-  10,000 findings. A call that stops returns a report with `after:` set;
-  pass it back as `after:` with the same other options to carry on, or use
+  9,990 findings. Whether a report ends the run and where the next slice
+  starts are read from the engine's end row, never its message: a call
+  that stops returns a report with `complete: false` and `after:` set to
+  the end row's cursor, which is opaque; pass it back exactly as given as
+  `after:` with the same other options to carry on (with other options the
+  engine refuses it), or use
   `stream/2`, which does that and frees the handle between slices. Slices
   together report exactly what one whole run reports. A cursor is a
   position, not a snapshot: writes between slices give an answer about a
-  mix of states.
+  mix of states, and the engine says so as data: each report's `fresh` is
+  `:stale` from the first slice that read another state.
 
   ## Budgets
 
   `:max_millis` and `:max_steps` are the statement budget of
-  `Glider.query/4`, passed to the engine. `check.run` obeys them from the
-  engine version whose procedures count steps (glider's `docs/DERIVED.md`,
-  "Budgets for procedures"); before it, `:limit` is what bounds a call.
+  `Glider.query/4`, passed to the engine, which keeps it: a stopped call is
+  `{:error, "statement stopped: ..."}`, never a report.
 
   Every call is a `[:glider, :query, ...]` telemetry span with `:procedure`
   `"check.run"`.
@@ -95,99 +99,162 @@ defmodule Glider.Check do
     * `:type`, `:dir` - for `:required`, the edge type each node of `label`
       must have, and its direction (`:out`, the default, `:in`, `:both`).
     * `:limit` - the most records this call looks at.
-    * `:after` - carry on from the `after` of the previous report.
+    * `:after` - carry on from the `after` of the previous report, as given.
+    * `:mixed` - `true` to accept a continuation after the database moved
+      (the report then says `fresh: :stale`); without it, such a slice is
+      `{:error, %Glider.Moved{}}`, since the run would describe two states.
     * `:max_millis`, `:max_steps` - the statement budget.
 
   Returns a `Glider.Check.Report`: the findings in the order the checks met
   them, one `Glider.Check.Summary` per check this call ran or stopped in,
-  and `after`, `nil` when the run is complete.
+  `complete`, and `after`, `nil` when the run is complete. It writes
+  nothing, and inside a transaction a refusal (a bad argument) does not
+  abort the transaction.
 
       {:ok, %Glider.Check.Report{findings: [%Glider.Check.Finding{severity: :fault, id: "e2"}]}} =
         Glider.Check.run(db)
   """
   @spec run(Glider.db(), keyword()) :: {:ok, Report.t()} | {:error, String.t()}
   def run(db, opts \\ []) do
-    with {:ok, args, budget} <- Procedure.split(opts, @args, "Glider.Check.run/2"),
+    with {:ok, args, budget} <- Procedure.split(opts, @args ++ [:mixed], "Glider.Check.run/2"),
+         {mixed, args} = Keyword.pop(args, :mixed, false),
          :ok <- Procedure.positive(Keyword.get(args, :limit), "limit:"),
-         {:ok, r} <- Procedure.call(db, "check.run", args, [max_rows: @max_rows] ++ budget) do
-      {:ok, report(r)}
+         {:ok, a} <-
+           Procedure.sliced(
+             db,
+             "check.run",
+             args,
+             [max_rows: @max_rows, probe: true, expect: :computed] ++ budget
+           ),
+         {:ok, report} <- report(a) do
+      if report.fresh == :stale and mixed != true,
+        do: {:error, %Glider.Moved{procedure: "check.run", revision: report.revision}},
+        else: {:ok, report}
     end
   end
 
   @doc """
-  The checks as a stream of `Glider.Check.Report`s, one a slice of
-  `:limit` records (default 10,000), fetched only as the stream is consumed.
-  The handle is free between slices. Takes the options of `run/2` except
-  `:after`; raises `Glider.Error` if a slice fails.
+  The checks, the whole run, read a slice of `:limit` records (default
+  10,000) at a time. The call fetches the first slice and returns
+  `{:ok, %Glider.Answer{revision: rev, fresh: :fresh}}`: an enumerable of
+  `Glider.Check.Report`s about the state at `revision`, read lazily from
+  then on; the handle is free between slices. Takes the options of
+  `run/2`; `:after` starts from a cursor a report gave.
 
-      faults =
-        db
-        |> Glider.Check.stream(limit: 50_000)
-        |> Stream.flat_map(& &1.findings)
-        |> Enum.filter(&(&1.severity == :fault))
+  Consumed in any way, the answer gives the reports of one whole run about
+  that one state, or raises: `Glider.Moved` if the database moved after
+  the first slice (any committed write; see `Glider.Moved` for the ways to
+  an answer on a busy database: here, run it inside `Glider.transaction/2`,
+  only on a handle that no more than a few other processes use: once about
+  as many other processes use it as there are dirty CPU schedulers
+  (`:erlang.system_info(:dirty_cpu_schedulers)`), the handle stalls for as
+  long as they keep calling, each call timing out after 60 s),
+  `Glider.Error` on a failure (a budget stop). With `partial: true` it
+  gives every report whatever the database does, each saying
+  `fresh: :stale` once it moved, and a run stopped by a failure can be
+  carried on with `after:` set to the last report's `after`.
+
+      {:ok, answer} = Glider.Check.stream(db, limit: 50_000)
+      faults = answer |> Stream.flat_map(& &1.findings) |> Enum.filter(&(&1.severity == :fault))
   """
-  @spec stream(Glider.db(), keyword()) :: Enumerable.t()
+  @spec stream(Glider.db(), keyword()) :: {:ok, Glider.Answer.t()} | {:error, term()}
   def stream(db, opts \\ []) do
-    if Keyword.has_key?(opts, :after) do
-      raise ArgumentError, "Glider.Check.stream/2 takes no :after; it pages itself"
-    end
+    {partial, opts} = Keyword.pop(opts, :partial, false)
 
-    opts = Keyword.put_new(opts, :limit, 10_000)
+    with {:ok, _, _} <- Procedure.split(opts, @args, "Glider.Check.stream/2") do
+      {start, opts} = Keyword.pop(Keyword.put_new(opts, :limit, 10_000), :after)
+      opts = if partial == true, do: [mixed: true] ++ opts, else: opts
 
-    Stream.resource(
-      fn -> {:next, nil} end,
-      fn
-        :done ->
-          {:halt, :done}
-
-        {:next, cursor} ->
-          case run(db, Keyword.put(opts, :after, cursor)) do
-            {:ok, %Report{after: nil} = report} -> {[report], :done}
-            {:ok, %Report{after: next} = report} -> {[report], {:next, next}}
-            {:error, reason} -> raise Glider.Error, message: reason, query: "check.run"
+      Procedure.answer(
+        "check.run",
+        start,
+        fn cursor ->
+          with {:ok, report} <- run(db, Keyword.put(opts, :after, cursor)) do
+            {:ok, report, %{complete: report.complete, next: report.after}}
           end
-      end,
-      fn _ -> :ok end
-    )
+        end,
+        fn r -> %{revision: r.revision, fresh: r.fresh} end,
+        &[&1],
+        fn first, now ->
+          if first == now,
+            do: :ok,
+            else: {:error, %Glider.Moved{procedure: "check.run", revision: first.revision}}
+        end,
+        partial == true
+      )
+    end
   end
 
   # ------------------------------------------------------------------ private
 
-  defp report(r) do
+  defp report(%{end: %{answered: false} = e}),
+    do: {:error, "check.run did not answer (#{e.reason})"}
+
+  defp report(%{rows: rows, end: e, message: message}) do
     {summaries, findings} =
-      Enum.split_with(r.rows, fn [_check, severity | _] -> severity == "summary" end)
+      Enum.split_with(rows, fn [_check, severity | _] -> severity == "summary" end)
 
-    summaries = Enum.map(summaries, &summary/1)
+    with {:ok, summaries} <- all(summaries, &summary/1),
+         {:ok, findings} <- all(findings, &finding/1) do
+      {:ok,
+       %Report{
+         findings: findings,
+         summaries: summaries,
+         complete: e.complete,
+         after: e.next,
+         revision: e.revision,
+         fresh: e.fresh,
+         message: message
+       }}
+    end
+  end
 
-    after_ =
-      Enum.find_value(summaries, fn
-        %Summary{status: :partial, cursor: cursor} -> cursor
-        _ -> nil
-      end)
+  defp all(rows, read) do
+    rows
+    |> Enum.reduce_while([], fn row, acc ->
+      case read.(row) do
+        {:ok, x} ->
+          {:cont, [x | acc]}
 
-    %Report{
-      findings: Enum.map(findings, &finding/1),
-      summaries: summaries,
-      after: after_,
-      message: r.message
-    }
+        :error ->
+          {:halt, {:error, "check.run gave a row this binding cannot read: #{inspect(row)}"}}
+      end
+    end)
+    |> case do
+      {:error, _} = error -> error
+      acc -> {:ok, Enum.reverse(acc)}
+    end
   end
 
   defp finding([check, severity, kind, id, detail]) do
-    %Finding{check: check, severity: severity(severity), kind: kind, id: id, detail: detail}
+    {:ok,
+     %Finding{check: check, severity: severity(severity), kind: kind, id: id, detail: detail}}
   end
 
-  defp summary([check, "summary", status, id, detail]) do
-    counts = :json.decode(detail)
+  defp finding(_), do: :error
 
-    %Summary{
-      check: check,
-      status: status(status),
-      records: Map.get(counts, "records", 0),
-      problems: Map.get(counts, "problems", 0),
-      cursor: id
-    }
+  defp summary([check, "summary", status, id, detail]) when status in ["done", "partial"] do
+    case (try do
+            :json.decode(detail)
+          rescue
+            _ -> nil
+          end) do
+      %{} = counts ->
+        {:ok,
+         %Summary{
+           check: check,
+           status: status(status),
+           records: Map.get(counts, "records", 0),
+           problems: Map.get(counts, "problems", 0),
+           cursor: id
+         }}
+
+      _ ->
+        :error
+    end
   end
+
+  defp summary(_), do: :error
 
   # Fixed vocabularies of the engine: mapped by table, never String.to_atom.
   defp severity("fault"), do: :fault

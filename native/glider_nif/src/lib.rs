@@ -101,7 +101,8 @@ struct State {
     /// The process holding an open transaction, and its monitor.
     owner: Option<(LocalPid, Option<Monitor>)>,
     /// A statement failed inside the transaction: only rollback is allowed.
-    aborted: bool,
+    /// The first error that failed a statement inside the transaction.
+    aborted: Option<String>,
 }
 
 /// How long a call waits for another process's transaction to finish.
@@ -117,7 +118,7 @@ impl Resource for DbResource {
                 let _ = g.rollback();
             }
             st.owner = None;
-            st.aborted = false;
+            st.aborted = None;
             self.free.notify_all();
         }
     }
@@ -165,15 +166,21 @@ impl DbResource {
     ) -> Result<T, String> {
         let mut st = self.acquire(caller)?;
         let in_tx = st.owner.is_some();
-        if in_tx && st.aborted {
-            return Err("the transaction was aborted by an earlier error; roll it back".into());
+        if in_tx {
+            if let Some(first) = &st.aborted {
+                return Err(format!(
+                    "the transaction was aborted by an earlier error ({first}); roll it back"
+                ));
+            }
         }
         let r = match st.graph.as_mut() {
             Some(g) => f(g),
             None => Err("this graph is closed".to_string()),
         };
-        if in_tx && r.is_err() {
-            st.aborted = true;
+        if in_tx {
+            if let Err(e) = &r {
+                st.aborted.get_or_insert_with(|| e.clone());
+            }
         }
         r
     }
@@ -188,8 +195,12 @@ impl DbResource {
         f: impl FnOnce(&mut Graph) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut st = self.acquire(caller)?;
-        if st.owner.is_some() && st.aborted {
-            return Err("the transaction was aborted by an earlier error; roll it back".into());
+        if st.owner.is_some() {
+            if let Some(first) = &st.aborted {
+                return Err(format!(
+                    "the transaction was aborted by an earlier error ({first}); roll it back"
+                ));
+            }
         }
         match st.graph.as_mut() {
             Some(g) => f(g),
@@ -229,7 +240,7 @@ fn new_handle(graph: Graph) -> ResourceArc<DbResource> {
         state: Mutex::new(State {
             graph: Some(graph),
             owner: None,
-            aborted: false,
+            aborted: None,
         }),
         free: Condvar::new(),
         replicators: Mutex::new(HashMap::new()),
@@ -1223,7 +1234,7 @@ fn begin(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
         return Err(e.to_string());
     }
     st.owner = Some((caller, Some(mon)));
-    st.aborted = false;
+    st.aborted = None;
     Ok(atoms::ok())
 }
 
@@ -1233,11 +1244,11 @@ fn end_tx(env: Env, db: &ResourceArc<DbResource>, commit: bool) -> Result<Atom, 
     if st.owner.is_none() {
         return Err("no transaction is open".into());
     }
-    let aborted = st.aborted;
+    let aborted = st.aborted.take();
     let r = match st.graph.as_mut() {
         Some(g) => {
             // Either ends the `begin()` block and puts autocommit back.
-            if commit && !aborted {
+            if commit && aborted.is_none() {
                 g.commit().map_err(|e| e.to_string())
             } else {
                 g.rollback().map_err(|e| e.to_string())
@@ -1248,14 +1259,13 @@ fn end_tx(env: Env, db: &ResourceArc<DbResource>, commit: bool) -> Result<Atom, 
     if let Some((_, Some(mon))) = st.owner.take() {
         env.demonitor(db, &mon);
     }
-    st.aborted = false;
     db.free.notify_all();
     drop(st);
     r?;
-    if commit && aborted {
-        return Err(
-            "the transaction was aborted by an earlier error and has been rolled back".into(),
-        );
+    if let (true, Some(first)) = (commit, aborted) {
+        return Err(format!(
+            "nothing was committed: the transaction was rolled back because a statement in it failed ({first})"
+        ));
     }
     Ok(atoms::ok())
 }
@@ -1271,7 +1281,20 @@ fn rollback(env: Env, db: ResourceArc<DbResource>) -> Result<Atom, String> {
 }
 
 /// Whether the calling process holds an open transaction on this handle.
-#[rustler::nif]
+/// The first error that failed a statement of the caller's open
+/// transaction, if one did: such a transaction will not commit.
+#[rustler::nif(schedule = "DirtyIo")]
+fn transaction_failure(env: Env, db: ResourceArc<DbResource>) -> Option<String> {
+    let st = db.lock();
+    match &st.owner {
+        Some((p, _)) if *p == env.pid() => st.aborted.clone(),
+        _ => None,
+    }
+}
+
+// Dirty: the state's lock is held while another process's statement runs,
+// so waiting for it must not take a normal scheduler.
+#[rustler::nif(schedule = "DirtyIo")]
 fn in_transaction(env: Env, db: ResourceArc<DbResource>) -> bool {
     let st = db.lock();
     st.owner

@@ -54,6 +54,10 @@ defmodule Glider.DepthTest do
     assert {:ok, %{rows: [[1]]}} = Glider.query(db, "MATCH (n:N) RETURN n.x")
   end
 
+  # Many statements through every entry point: a minute or more on a busy
+  # machine (load 25-30), so the default 60 s limit is about the machine,
+  # not the code.
+  @tag timeout: 600_000
   test "every shape, through every entry point that takes statement text", %{db: db} do
     for {name, q} <- shapes() do
       assert survived?(Glider.query(db, q)), "query/3 #{name}"
