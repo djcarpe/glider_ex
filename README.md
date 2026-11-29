@@ -368,17 +368,39 @@ hammers one handle from 16 schedulers to prove the serialisation holds.
 (another process's transaction open, or another call running) joins the
 handle's line and waits in `receive`: it holds no scheduler, normal or
 dirty, and uses no processor time. Waiters are served in the order they
-came, each once; while a transaction is open its owner's own calls go
-ahead of the line. So a transaction runs as fast with a thousand processes
+came, each once; while a transaction is open its owner's own calls go ahead
+of the line. So a transaction runs as fast with a thousand processes
 waiting for the handle as with none, other handles are not slowed, and the
 line costs a process blocked in `receive` per waiter. A waiter that is
 killed leaves the line; an owner that dies has its transaction rolled back
-and the next in line goes on at once. A call that has waited 60 s for
-another process's transaction returns `{:error, "timed out waiting for
-another process's transaction"}` and leaves the line
-(`config :glider_ex, transaction_wait: milliseconds` sets the limit); a call
-waiting only behind other calls (no transaction open) waits for them,
-however long. `Glider.health/2` reports how many are waiting (`waiting`).
+and the next in line goes on at once.
+
+A turn the head of the line does not take within 250 ms (it is suspended,
+busy with other work, or gone; `config :glider_ex, turn_hold:` sets it) is
+passed on to the next, and the head goes to the back of the line, where it
+finds its place when it calls. So a handle with callers waiting is never
+held by one that does not come for longer than that.
+
+How long a call waits: by default, a wait for another process's
+transaction ends after 60 s with `{:error, "timed out waiting for another
+process's transaction"}` (`config :glider_ex, transaction_wait:` sets the
+limit), and a wait only behind other calls (no transaction open) lasts as
+long as they take. A call given `wait: milliseconds` (`query/4`, `cursor/4`,
+`transaction/3`, and every function of `Glider.Changes`, `Glider.Check`,
+`Glider.Structure` and `health/2`) waits at most that long in all, then gets
+the same error and leaves the line. A statement's own budget
+(`:max_millis`, `:max_steps`) starts when the statement starts: time spent
+waiting for the handle does not count against it.
+
+The few calls that never queue: metrics reads (`Glider.Telemetry.metrics/1`,
+`prometheus/1`, `otlp_metrics/2`, `emit_db_metrics/1`) never wait, and while
+a call is running they report a handle's values as the last read found them
+(at open, at the latest); `close/1` waits for a running call ahead of the
+line, and not for another process's transaction (it rolls it back); a
+memory database's replication pass (`Glider.Replication.sync/3`, `lag/3`,
+`enforce_retention/3`) waits for a running call on a thread of its own,
+while the calling process waits in `receive`. `Glider.health/2` reports how
+many are waiting (`waiting`).
 
 For a supervised single writer, wrap the handle in a `GenServer`. For read
 parallelism, open several handles onto separate graphs rather than sharing one.
@@ -489,6 +511,14 @@ Waiting for a handle (since the derived-data branch at `d5f6bce`):
 - The 60 s limit on waiting for another process's transaction is the same,
   with the same error, and can be set: `config :glider_ex,
   transaction_wait: milliseconds`.
+- A call can bound its own wait: `wait: milliseconds` on `query/4`,
+  `cursor/4`, `transaction/3` and the wrappers. A turn not taken within
+  250 ms passes on (`config :glider_ex, turn_hold:`).
+- Metrics reads never wait: while a call is running they report the last
+  values read. `close/1` waits for a running call in line, ahead of others.
+  A memory database's replication pass runs on a thread of its own.
+- A statement's `:max_millis` starts when the statement starts, not when
+  the call was made.
 - `Glider.Health` gains `waiting`, the number of processes in the handle's
   line.
 
