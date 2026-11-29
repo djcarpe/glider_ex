@@ -152,14 +152,16 @@ defmodule Glider.ChangesTest do
       stream = Changes.stream(db, rev, limit: 2)
       # nothing runs until it is consumed: a write now is still seen
       Glider.run!(db, "CREATE (:Late)")
-      slices = Enum.to_list(stream)
-      assert Enum.all?(slices, &match?(%Slice{}, &1))
-      assert %Slice{complete: true} = List.last(slices)
-      all = Enum.flat_map(slices, & &1.changes)
+      all = Enum.to_list(stream)
+      assert Enum.all?(all, &match?(%Change{}, &1))
       assert Enum.take(all, 5) == whole
       assert length(all) == 6
-      assert [%Slice{changes: [first | _]}] = Enum.take(stream, 1)
-      assert first == hd(whole)
+      assert Enum.take(stream, 1) == [hd(whole)]
+
+      # partial: true gives the slices themselves
+      slices = db |> Changes.stream(rev, limit: 2, partial: true) |> Enum.to_list()
+      assert Enum.all?(slices, &match?(%Slice{}, &1)) and List.last(slices).complete
+      assert Enum.flat_map(slices, & &1.changes) == all
     end
   end
 
@@ -186,13 +188,16 @@ defmodule Glider.ChangesTest do
       assert {:ok, %Slice{}} = Changes.since(db, oldest)
     end
 
-    test "the stream ends with the same struct, as data, never as an empty stream" do
+    test "the stream raises the same struct, never an empty stream; partial: true gives it as data" do
       db = journaled()
       stream = Changes.stream(db, 0)
-      assert [%Unanswerable{reason: :installed, oldest: oldest}] = Enum.to_list(stream)
-      assert is_integer(oldest)
-      assert Enum.count(stream) == 1
-      assert [%Unanswerable{}] = Enum.take(stream, 1)
+      e = assert_raise Unanswerable, fn -> Enum.to_list(stream) end
+      assert e.reason == :installed and is_integer(e.oldest)
+      assert_raise Unanswerable, fn -> Enum.count(stream) end
+      assert_raise Unanswerable, fn -> Enum.take(stream, 1) end
+
+      assert [%Unanswerable{reason: :installed}] =
+               db |> Changes.stream(0, partial: true) |> Enum.to_list()
     end
 
     test "after release: the floor rises and says why" do

@@ -104,8 +104,17 @@ defmodule Glider.StructureTest do
                Structure.classes(db, by: :colors, colors: "designs", fresh: :require)
 
       # a stream ends with it as data, never a raise
+      e =
+        assert_raise Stale, fn ->
+          db |> Structure.stream({:read, "designs"}, fresh: :require) |> Enum.to_list()
+        end
+
+      assert e.kept == k
+
       assert [%Stale{kept: ^k}] =
-               db |> Structure.stream({:read, "designs"}, fresh: :require) |> Enum.to_list()
+               db
+               |> Structure.stream({:read, "designs"}, fresh: :require, partial: true)
+               |> Enum.to_list()
 
       assert :ok = Structure.drop(db, "designs")
       assert {:ok, []} = Structure.stored(db)
@@ -159,7 +168,7 @@ defmodule Glider.StructureTest do
 
       assert %{"template" => id, "instances" => 6, "nodes" => 7, "root" => "Station"} = t
 
-      assert [%Slice{rows: [^t | _]}] =
+      assert [^t] =
                db
                |> Structure.stream(:templates, types: @types, labels: ["Station"])
                |> Enum.take(1)
@@ -318,12 +327,7 @@ defmodule Glider.StructureTest do
     assert reason =~ "CREATE EXTENSION structure"
   end
 
-  defp rows(stream) do
-    slices = Enum.to_list(stream)
-    assert Enum.all?(slices, &match?(%Slice{}, &1))
-    assert List.last(slices).complete
-    Enum.flat_map(slices, & &1.rows)
-  end
+  defp rows(stream), do: Enum.to_list(stream)
 
   # The node ids a glider-compact/1 text writes: a card's handle (`n12:`)
   # or a use's id list (`T3 n7..9,12 ...`), each node once.

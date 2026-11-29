@@ -5,10 +5,11 @@ defmodule Glider.Structure.Stale do
   reason `stale` in its end row). Compute it again (`store:`), or ask with
   `fresh: :report`.
 
-  Data, not a failure: returned as `{:error, %Glider.Structure.Stale{}}`,
-  and the last element of a `Glider.Structure.stream/3`; never raised by
-  this library, and inside a transaction it leaves the transaction as it
-  was.
+  The engine says it as data, not as a failure of the statement (inside a
+  transaction it leaves the transaction as it was). A call returns it as
+  `{:error, %Glider.Structure.Stale{}}`; `Glider.Structure.stream/3`
+  raises it (an exception carrying the same fields), or with
+  `partial: true` gives it as its last element.
 
     * `kept` - which keeping of the record.
     * `revision` - the revision it was made at.

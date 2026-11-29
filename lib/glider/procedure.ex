@@ -101,14 +101,28 @@ defmodule Glider.Procedure do
   # row taken off, `end` the end row as a map with atom keys (`reason` and
   # `fresh` atoms of the engine's fixed sets). A result that breaks the
   # contract is `{:error, reason}` saying how, never an answer.
+  #
+  # `opts` may carry `expect:` (taken off before the call): `:kept` (an
+  # answer about a kept record: `kept` must be named), `:computed` (no
+  # `kept`), or `:any`. Every answer is also held to what the documents
+  # say its procedure fills: the journal (`changes.since`) fills `oldest`
+  # and `watermark` and never `kept`, `revision` or `fresh`; every other
+  # procedure the reverse, and an answered slice of one says its
+  # `revision` and `fresh`.
   def sliced(db, procedure, args, opts) do
-    with {:ok, r} <- call(db, procedure, args, opts), do: split_end(r, procedure)
+    {expect, opts} = Keyword.pop(opts, :expect, :any)
+
+    with {:ok, r} <- call(db, procedure, args, opts),
+         {:ok, a} <- split_end(r, procedure),
+         :ok <- fills(a.end, procedure, expect),
+         do: {:ok, a}
   end
 
   @doc false
   def split_end(%{columns: columns, rows: rows} = r, procedure) do
     with {:ok, own} <- own_columns(columns, procedure),
          {:ok, body, last} <- last_row(rows, procedure),
+         :ok <- widths(rows, length(columns), procedure),
          :ok <- body_rows(body, procedure),
          {:ok, end_} <- end_row(last, length(own), procedure),
          :ok <- cannot_shape(end_, own, body, procedure) do
@@ -120,6 +134,56 @@ defmodule Glider.Procedure do
          message: Map.get(r, :message),
          touched: Map.get(r, :touched, 0)
        }}
+    end
+  end
+
+  @doc false
+  # What the documents say `procedure` fills (see `sliced/4`).
+  def fills(e, "changes.since" = procedure, _expect) do
+    cond do
+      e.kept != nil or e.revision != nil or e.fresh != nil ->
+        broken(procedure, "the journal's end row names a kept record, a revision or freshness")
+
+      e.answered and not is_integer(e.watermark) ->
+        broken(procedure, "an answer without a watermark")
+
+      true ->
+        :ok
+    end
+  end
+
+  def fills(e, procedure, expect) do
+    cond do
+      e.oldest != nil or e.watermark != nil ->
+        broken(procedure, "oldest or watermark, which only the change journal gives")
+
+      not e.answered ->
+        :ok
+
+      not is_integer(e.revision) or e.fresh == nil ->
+        broken(procedure, "an answer without its revision and freshness")
+
+      expect == :kept and e.kept == nil ->
+        broken(procedure, "an answer about a kept record that does not name the keeping")
+
+      expect == :computed and e.kept != nil ->
+        broken(procedure, "an answer computed in the call that names a kept record")
+
+      true ->
+        :ok
+    end
+  end
+
+  defp widths(rows, width, procedure) do
+    case Enum.find_index(rows, &(length(&1) != width)) do
+      nil ->
+        :ok
+
+      i ->
+        broken(
+          procedure,
+          "row #{i + 1} has #{length(Enum.at(rows, i))} cells for #{width} columns"
+        )
     end
   end
 
@@ -287,13 +351,20 @@ defmodule Glider.Procedure do
 
   @doc false
   # Slices of one answer as a lazy stream. `fetch.(cursor)` (nil first, or
-  # the caller's `after:`) returns `{:ok, element, end}` or `{:error,
-  # reason}`; the stream emits each slice's `element`, follows the end row's
-  # `next` exactly as given and stops after the slice that says it is
-  # complete. When a slice cannot answer, `cannot.(element, end, message)` is the
-  # last element emitted (data, never a raise). `failed.(reason)` raises for
-  # an error (a budget stop, a bad argument, a broken contract).
-  def stream(start, fetch, cannot, failed) do
+  # the caller's `after:`) returns `{:ok, slice, %{complete:, next:}}` or
+  # `{:error, reason}`; the stream follows `next` exactly as given and stops
+  # after the slice that says it is complete.
+  #
+  # By default (`partial: false`) it yields `items.(slice)` for each slice,
+  # and a slice that cannot be had raises: an exception struct (a reason the
+  # engine gave as data, or a computed answer that moved) is raised as it
+  # is, anything else as `Glider.Error`. So whatever a caller writes gets the
+  # whole answer from one state or an exception.
+  #
+  # With `partial: true` it yields the slices themselves and, when the
+  # engine cannot go on, that struct as the last element; only a failure
+  # that is not data (a budget stop, a bad argument) raises.
+  def stream(start, fetch, items, partial?, query) do
     Stream.resource(
       fn -> {:next, start} end,
       fn
@@ -302,22 +373,19 @@ defmodule Glider.Procedure do
 
         {:next, cursor} ->
           case fetch.(cursor) do
-            {:ok, element, %{answered: false} = e, message} ->
-              {[cannot.(element, e, message)], :done}
-
-            {:ok, element, %{complete: true}, _} ->
-              {[element], :done}
-
-            {:ok, element, %{next: next}, _} ->
-              {[element], {:next, next}}
-
-            {:error, reason} ->
-              failed.(reason)
+            {:ok, slice, %{complete: true}} -> {emit(slice, items, partial?), :done}
+            {:ok, slice, %{next: next}} -> {emit(slice, items, partial?), {:next, next}}
+            {:error, %{__exception__: true} = e} when partial? -> {[e], :done}
+            {:error, %{__exception__: true} = e} -> raise e
+            {:error, reason} -> raise Glider.Error, message: reason, query: query
           end
       end,
       fn _ -> :ok end
     )
   end
+
+  defp emit(slice, _items, true), do: [slice]
+  defp emit(slice, items, false), do: items.(slice)
 
   @doc false
   # Rows as maps keyed by the engine's column names (binaries from data).

@@ -7,12 +7,14 @@ defmodule Glider.Changes.Unanswerable do
   where there is one).
 
   `Glider.Changes.since/3` returns it as `{:error, %Glider.Changes.Unanswerable{}}`;
-  `Glider.Changes.stream/3` gives it as its last element, from whichever
-  slice finds it (a struct of data, not raised).
+  `Glider.Changes.stream/3` raises it, from whichever slice finds it (or,
+  with `partial: true`, gives it as its last element).
 
   The engine says it as data (the end row's `answered: false`), and it is
   not a failure of the statement: inside a transaction it leaves the
-  transaction as it was.
+  transaction as it was. Of the reasons below, `reset` is one the engine
+  keeps for a journal whose state was lost; none of today's tests could
+  make it.
 
     * `revision` - the revision asked about.
     * `reason` - why, one of the engine's fixed set:

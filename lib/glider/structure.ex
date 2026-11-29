@@ -77,7 +77,7 @@ defmodule Glider.Structure do
   and `plan/2` answer a slice at a time (at most 9,999 rows and the
   engine's end row a call; `limit:` lowers it). Pass `after` back exactly
   as given with the same other options for the next slice, or use
-  `stream/3`, which yields the slices themselves.
+  `stream/3`.
 
   What an answer in slices is true of:
 
@@ -85,17 +85,19 @@ defmodule Glider.Structure do
       `expand/3`, `plan/2` given `dictionary:`): the engine seals the
       cursor to the keeping its first slice read. If the record is kept
       again or dropped before the next slice, the next call returns
-      `{:error, %Glider.Structure.Replaced{}}` and a stream ends with that
-      struct as its last element, so no answer mixes two keepings. A write
-      to the graph is not another keeping: the answer goes on and its
-      slices say `fresh: :stale` from then on.
+      `{:error, %Glider.Structure.Replaced{}}`, so no answer mixes two
+      keepings. A write to the graph is not another keeping: the answer
+      goes on and its slices say `fresh: :stale` from then on (under
+      `fresh: :require`, such a slice is `{:error, %Glider.Structure.Stale{}}`).
     * Computed in the call (`colors/2`, `classes/2`, `templates/2`,
-      `paths/2`, `plan/2`, `expand/3` without a kept record): the answer
-      goes on when the database moves between slices, and every slice
-      says `fresh: :stale` from the first that read another state to the
-      last. A complete answer whose last slice says `:fresh` read one
-      state; one that says `:stale` describes a mix of states, and a
-      caller that needs one state asks again from the start.
+      `paths/2`, `plan/2`, `expand/3` without a kept record): when the
+      database moves between slices, a continuation is
+      `{:error, %Glider.Moved{}}`, since its rows would describe another
+      state than the slices before. A caller that accepts a mix of states
+      passes `mixed: true` and gets the slice, saying `fresh: :stale`.
+
+  `stream/3` gives the rows of one whole answer or raises; its
+  `partial: true` gives the slices and the cut-off as data instead.
 
   ## Freshness
 
@@ -105,14 +107,19 @@ defmodule Glider.Structure do
   build that cannot be read in slices is
   `{:error, %Glider.Structure.KeepAgain{}}`: keep it again.
 
+  Of the reasons the engine has for not answering, a caller of these
+  functions can receive `stale`, `replaced` and `keep_again`; freshness is
+  `:fresh` or `:stale` here (`:unknown` comes only from vector spaces,
+  which this library does not wrap yet).
+
   ## Budgets, transactions, telemetry
 
   Every function takes `:max_millis` and `:max_steps`, the statement
   budget, and the engine keeps it in every procedure: a stopped call is
   `{:error, "statement stopped: ..."}` (the binding's error for a stopped
   statement, never an answer and never a `Stale` or `Replaced`), and a
-  stream stopped that way raises `Glider.Error`; carry on with `after:` set
-  to the last slice's `after`. Unknown options are errors that name them.
+  stream stopped that way raises `Glider.Error`; carry on with
+  `partial: true` and `after:` set to the last slice's `after`. Unknown options are errors that name them.
 
   A call that writes nothing (no `store:` or `write:`) leaves a caller's
   transaction as it was, whatever it answers. A call that keeps something
@@ -150,7 +157,8 @@ defmodule Glider.Structure do
     :write,
     :summary,
     :after,
-    :limit
+    :limit,
+    :mixed
   ]
   @classes [
     :by,
@@ -167,7 +175,8 @@ defmodule Glider.Structure do
     :depth,
     :props,
     :after,
-    :limit
+    :limit,
+    :mixed
   ]
   @read [:identity, :fresh, :after, :limit]
   @templates [
@@ -183,7 +192,8 @@ defmodule Glider.Structure do
     :dictionary,
     :fresh,
     :after,
-    :limit
+    :limit,
+    :mixed
   ]
   @expand [
     :root,
@@ -197,13 +207,14 @@ defmodule Glider.Structure do
     :max_nodes,
     :identity,
     :after,
-    :limit
+    :limit,
+    :mixed
   ]
   # expand's rows carry labels and properties: a slice of the engine's 9,999
   # can pass the result's byte cap, so a call takes fewer unless asked.
   @expand_rows 2_000
 
-  @paths [:kind, :types, :dir, :labels, :min_count, :max_hops, :after, :limit]
+  @paths [:kind, :types, :dir, :labels, :min_count, :max_hops, :after, :limit, :mixed]
   @plan [
     :types,
     :dir,
@@ -221,7 +232,8 @@ defmodule Glider.Structure do
     :text,
     :find,
     :after,
-    :limit
+    :limit,
+    :mixed
   ]
   @compact [:fresh, :by, :find]
 
@@ -262,7 +274,7 @@ defmodule Glider.Structure do
   `:types`, `:dir` (`:out`, `:in`, `:both`), `:props`, `:labels`,
   `:identity`, `:store` (keep it under a name), `:write` (set the colour as
   this property), `:summary` (one row per depth instead), `:after`,
-  `:limit`, and the budget.
+  `:limit`, `:mixed`, and the budget.
 
   Rows are `%{"id" => id, "color" => hex}` (and `"identity"`), in id order;
   with `summary: true`, `%{"depth" => d, "colors" => n, "selected" => m}`.
@@ -277,7 +289,7 @@ defmodule Glider.Structure do
   def colors(db, opts \\ []) do
     with {:ok, args, budget} <- Procedure.split(opts, @colors, "Glider.Structure.colors/2"),
          :ok <- limit(args) do
-      slice(db, "structure.colors", args, budget)
+      slice(db, "structure.colors", args, budget, :computed)
     end
   end
 
@@ -288,7 +300,7 @@ defmodule Glider.Structure do
   `:keys`, `:types`, `:dir`, `:colors` (a kept colouring's name, with
   `by: :colors`), `:fresh` (`:report` or `:require`, for a kept colouring),
   `:depth`, `:props` (for colours computed in the call), `:identity`,
-  `:min_size`, `:members`, `:summary`, `:after`, `:limit`, and the budget.
+  `:min_size`, `:members`, `:summary`, `:after`, `:limit`, `:mixed`, and the budget.
 
   Rows are `%{"class" => n, "size" => s, "first" => id, "members" => [id]}`
   (and `"identities"`). The members are distinct nodes that the structure
@@ -305,7 +317,7 @@ defmodule Glider.Structure do
   def classes(db, opts \\ []) do
     with {:ok, args, budget} <- Procedure.split(opts, @classes, "Glider.Structure.classes/2"),
          :ok <- limit(args) do
-      slice(db, "structure.classes", args, budget)
+      slice(db, "structure.classes", args, budget, kept_if(args, :colors))
     end
   end
 
@@ -330,7 +342,7 @@ defmodule Glider.Structure do
   def read(db, name, opts \\ []) when is_binary(name) do
     with {:ok, args, budget} <- Procedure.split(opts, @read, "Glider.Structure.read/3"),
          :ok <- limit(args) do
-      slice(db, "structure.read", [name: name] ++ args, budget)
+      slice(db, "structure.read", [name: name] ++ args, budget, :kept)
     end
   end
 
@@ -377,7 +389,7 @@ defmodule Glider.Structure do
   Options: `:types`, `:dir` (`:out` or `:in`), `:labels`, `:min_nodes`,
   `:min_count`, `:max_nodes`, `:identity`, `:instances` (a template id, or
   `"*"`, to list instances instead), `:grouped`, `:dictionary` (a kept
-  dictionary's templates instead), `:fresh`, `:after`, `:limit`, and the
+  dictionary's templates instead), `:fresh`, `:after`, `:limit`, `:mixed`, and the
   budget.
 
   Rows are `%{"rank", "template", "root", "nodes", "edges", "slots",
@@ -396,7 +408,7 @@ defmodule Glider.Structure do
     with {:ok, args, budget} <-
            Procedure.split(opts, @templates, "Glider.Structure.templates/2"),
          :ok <- limit(args) do
-      slice(db, "structure.templates", args, budget)
+      slice(db, "structure.templates", args, budget, kept_if(args, :dictionary))
     end
   end
 
@@ -417,7 +429,7 @@ defmodule Glider.Structure do
   Options: `:root`, `:dictionary` (use a kept dictionary's templates),
   `:fresh`, the arguments `templates/2` was asked with (`:types`, `:dir`,
   `:labels`, `:min_nodes`, `:min_count`, `:max_nodes`, `:identity`),
-  `:after`, `:limit`, and the budget.
+  `:after`, `:limit`, `:mixed`, and the budget.
 
   Rows are maps: `"kind"` (`"node"` or `"edge"`), `"id"`, `"labels"`,
   `"type"`, `"from"`, `"to"`, `"props"` (a map with binary keys) and
@@ -437,7 +449,8 @@ defmodule Glider.Structure do
     with {:ok, args, budget} <- Procedure.split(opts, @expand, "Glider.Structure.expand/3"),
          :ok <- limit(args),
          args = Keyword.put_new(args, :limit, @expand_rows),
-         {:ok, s} <- slice(db, "structure.expand", [of: of] ++ args, budget) do
+         {:ok, s} <-
+           slice(db, "structure.expand", [of: of] ++ args, budget, kept_if(args, :dictionary)) do
       {:ok, %{s | rows: Enum.map(s.rows, &props_map/1)}}
     end
   end
@@ -448,7 +461,7 @@ defmodule Glider.Structure do
   (`kind: :chains`), one slice of the answer.
 
   Options: `:kind`, `:types`, `:dir`, `:labels`, `:min_count`, `:max_hops`,
-  `:after`, `:limit`, and the budget. Pattern rows are `%{"rank",
+  `:after`, `:limit`, `:mixed`, and the budget. Pattern rows are `%{"rank",
   "pattern", "path", "hops", "paths", "ends", "maximal"}`; chain rows
   `%{"chain", "pattern", "path", "hops", "from", "to", "interior", "nodes"}`.
 
@@ -462,7 +475,7 @@ defmodule Glider.Structure do
   def paths(db, opts \\ []) do
     with {:ok, args, budget} <- Procedure.split(opts, @paths, "Glider.Structure.paths/2"),
          :ok <- limit(args) do
-      slice(db, "structure.paths", args, budget)
+      slice(db, "structure.paths", args, budget, :computed)
     end
   end
 
@@ -477,7 +490,7 @@ defmodule Glider.Structure do
   `:min_count`, `:max_nodes`, `:identity`, `:by` (`:tokens` or `:bytes`),
   `:lambda`, `:store` (keep the chosen dictionary under a name),
   `:dictionary` (write with a kept one), `:fresh`, `:text` (`:compact`,
-  `:plain` or `:dictionary`), `:find`, `:after`, `:limit`, and the budget.
+  `:plain` or `:dictionary`), `:find`, `:after`, `:limit`, `:mixed`, and the budget.
 
   Returns a `Glider.Structure.Plan`; given `dictionary:`, its `kept`,
   `revision` and `fresh` say which keeping was used and how it stands.
@@ -494,7 +507,7 @@ defmodule Glider.Structure do
     with {:ok, args, budget} <- Procedure.split(opts, @plan, "Glider.Structure.plan/2"),
          :ok <- limit(args),
          :ok <- ids(Keyword.get(args, :nodes)),
-         {:ok, a} <- sliced(db, "structure.plan", args, budget) do
+         {:ok, a} <- sliced(db, "structure.plan", args, budget, kept_if(args, :dictionary)) do
       rows = Procedure.maps(a.columns, a.rows)
       {total, candidates} = Enum.split_with(rows, &(&1["kind"] == "total"))
 
@@ -636,41 +649,50 @@ defmodule Glider.Structure do
   # ------------------------------------------------------------ streams
 
   @doc """
-  An answer in slices as a lazy stream of its `Glider.Structure.Slice`s,
-  fetched one at a time only as the stream is consumed, following the end
-  row's cursor as given and ending after the slice that says it is
-  complete. The handle is free between slices.
+  An answer in slices as a lazy stream of its rows (maps), fetched a slice
+  at a time only as the stream is consumed, following the end row's
+  cursor as given and ending after the slice that says it is complete. The
+  handle is free between slices.
 
   `procedure` is `:colors`, `:classes`, `:templates`, `:paths`,
   `{:read, name}` for a kept colouring, or `{:expand, of}`; `opts` are that
-  function's, checked when the stream is made (`store:` and `write:` are
-  refused: a stream asks again for every slice). `:after` starts from a
-  cursor a slice gave.
+  function's, checked when the stream is made (`store:`, `write:` and
+  `mixed:` are refused). `:after` starts from a cursor a slice gave.
 
-  What a stream ends with, and what it means:
+  Consumed in any way (`Enum.to_list/1`, a comprehension, `Enum.reduce/3`,
+  `Stream.take_while/2`), it gives the rows of one whole answer about one
+  keeping and one state, or raises:
 
-    * a `Slice` with `complete: true`: the whole answer. Its `fresh` says
-      whether the answer read one state (`:fresh`) or the database moved
-      during it (`:stale`; computed answers go on across a change and say
-      so, see the moduledoc).
-    * a `Glider.Structure.Replaced`: the kept record was kept again or
-      dropped between two slices; the slices before it are of the earlier
-      keeping and the answer is not whole. Ask again from the start.
-    * a `Glider.Structure.Stale`: asked with `fresh: :require`, and the
-      kept record is not fresh.
-    * a `Glider.Structure.KeepAgain`: an older build's colouring, which can
-      be read only whole; keep it again.
+    * `Glider.Structure.Replaced` - the kept record was kept again or
+      dropped between two slices;
+    * `Glider.Structure.Stale` - asked with `fresh: :require`, and the kept
+      record is not fresh (on any slice);
+    * `Glider.Structure.KeepAgain` - an older build's colouring, which can
+      be read only whole: keep it again;
+    * `Glider.Moved` - an answer computed in the call, and the database
+      moved after its first slice, so its rows would describe two states;
+    * `Glider.Error` - any other failure (a budget stop, a bad argument).
 
-  None of these is raised, and none is an empty stream. A failure (a
-  budget stop, a bad argument, a broken contract) raises `Glider.Error`;
-  carry on with `after:` set to the last slice's `after`.
+  The structs are exceptions carrying the engine's facts, so whoever
+  rescues one has the reason as data.
+
+  With `partial: true` the stream yields the `Glider.Structure.Slice`s
+  themselves (each with `after`, `kept`, `revision`, `fresh`), goes on
+  across a moved database (its slices say `fresh: :stale`), and ends with
+  the `Replaced`, `Stale` or `KeepAgain` as its last element instead of
+  raising: an answer that may be partial or about a mix of states, for a
+  caller that handles that itself. A failure still raises, and such a
+  stream can be carried on with `after:` set to the last slice's `after`.
 
       {:ok, db} = Glider.open()
       :ok = Glider.Structure.install(db)
       Glider.run!(db, "CREATE (:A), (:A), (:B)")
       {:ok, _} = Glider.Structure.colors(db, store: "designs")
-      [%Glider.Structure.Slice{complete: false}, %Glider.Structure.Slice{complete: true, fresh: :fresh}] =
+      [%{"id" => _, "color" => _}, _, _] =
         db |> Glider.Structure.stream({:read, "designs"}, limit: 2) |> Enum.to_list()
+
+      [%Glider.Structure.Slice{complete: false}, %Glider.Structure.Slice{complete: true, fresh: :fresh}] =
+        db |> Glider.Structure.stream({:read, "designs"}, limit: 2, partial: true) |> Enum.to_list()
   """
   @spec stream(Glider.db(), atom() | {:read | :expand, String.t()}, keyword()) :: Enumerable.t()
   def stream(db, procedure, opts \\ []) do
@@ -685,10 +707,15 @@ defmodule Glider.Structure do
         other -> raise ArgumentError, "Glider.Structure.stream/3 cannot stream #{inspect(other)}"
       end
 
+    {partial, opts} = Keyword.pop(opts, :partial, false)
+
     case Procedure.split(opts, allowed, "Glider.Structure.#{what}") do
       {:ok, args, _} ->
         if Keyword.has_key?(args, :store) or Keyword.has_key?(args, :write),
           do: raise(ArgumentError, "Glider.Structure.stream/3 takes no :store or :write")
+
+        if Keyword.has_key?(args, :mixed),
+          do: raise(ArgumentError, "Glider.Structure.stream/3 takes partial: true, not :mixed")
 
         with {:error, reason} <- limit(args), do: raise(ArgumentError, reason)
 
@@ -697,30 +724,24 @@ defmodule Glider.Structure do
     end
 
     {start, opts} = Keyword.pop(opts, :after)
+    opts = if partial == true and allowed != @read, do: [mixed: true] ++ opts, else: opts
 
     Procedure.stream(
       start,
       fn cursor ->
-        case fetch.(Keyword.put(opts, :after, cursor)) do
-          {:ok, %Slice{} = s} ->
-            {:ok, s, %{answered: true, complete: s.complete, next: s.after}, s.message}
-
-          {:error, %{__struct__: m} = cannot} when m in [Stale, Replaced, KeepAgain] ->
-            {:ok, cannot, %{answered: false}, nil}
-
-          {:error, _} = error ->
-            error
-        end
+        with {:ok, %Slice{} = s} <- fetch.(Keyword.put(opts, :after, cursor)),
+             do: {:ok, s, %{complete: s.complete, next: s.after}}
       end,
-      fn cannot, _end, _message -> cannot end,
-      fn reason -> raise Glider.Error, message: reason end
+      & &1.rows,
+      partial == true,
+      "structure"
     )
   end
 
   # ------------------------------------------------------------ private
 
-  defp slice(db, procedure, args, budget) do
-    with {:ok, a} <- sliced(db, procedure, args, budget) do
+  defp slice(db, procedure, args, budget, expect) do
+    with {:ok, a} <- sliced(db, procedure, args, budget, expect) do
       {:ok,
        %Slice{
          rows: Procedure.maps(a.columns, a.rows),
@@ -734,16 +755,31 @@ defmodule Glider.Structure do
     end
   end
 
-  # A call that keeps or writes nothing is a probe: inside a caller's
-  # transaction its refusal does not abort the transaction. A question the
-  # engine does not answer is the distinct struct for its reason.
-  defp sliced(db, procedure, args, budget) do
+  defp kept_if(args, key), do: if(is_binary(Keyword.get(args, key)), do: :kept, else: :computed)
+
+  # One statement. A call that keeps or writes nothing is a probe: inside a
+  # caller's transaction its refusal does not abort the transaction. A
+  # question the engine does not answer is the distinct struct for its
+  # reason; a computed answer whose database moved after its first slice is
+  # `Glider.Moved` unless `mixed: true`; a kept record asked for with
+  # `fresh: :require` that is not fresh in this slice is `Stale`.
+  defp sliced(db, procedure, args, budget, expect) do
+    {mixed, args} = Keyword.pop(args, :mixed, false)
     writes? = Keyword.get(args, :store) != nil or Keyword.get(args, :write) != nil
-    opts = [max_rows: @max_rows, probe: not writes?] ++ budget
+    opts = [max_rows: @max_rows, probe: not writes?, expect: expect] ++ budget
+
+    require? = Keyword.get(args, :fresh) in [:require, "require"]
 
     case Procedure.sliced(db, procedure, args, opts) do
       {:ok, %{end: %{answered: false} = e, message: message}} ->
         {:error, cannot(e, message, procedure)}
+
+      {:ok, %{end: %{kept: nil, fresh: :stale} = e}} when mixed != true ->
+        {:error, %Glider.Moved{procedure: procedure, revision: e.revision}}
+
+      {:ok, %{end: %{kept: k, fresh: f} = e, message: message}}
+      when k != nil and f != :fresh and require? ->
+        {:error, %Stale{kept: k, revision: e.revision, fresh: f, message: message}}
 
       other ->
         other
@@ -765,7 +801,7 @@ defmodule Glider.Structure do
   # One plan statement; a fresh: :require refusal comes back as data in its
   # end row.
   defp total(db, args, budget) do
-    with {:ok, a} <- sliced(db, "structure.plan", args, budget) do
+    with {:ok, a} <- sliced(db, "structure.plan", args, budget, :kept) do
       case Enum.find(Procedure.maps(a.columns, a.rows), &(&1["kind"] == "total")) do
         nil -> {:error, "structure.plan gave no total row"}
         total -> {:ok, total, a.end}

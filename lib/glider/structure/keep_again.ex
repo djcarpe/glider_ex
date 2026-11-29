@@ -6,8 +6,11 @@ defmodule Glider.Structure.KeepAgain do
   it again (`Glider.Structure.colors/2` or `plan/2` with `store:`), then
   read it in slices.
 
-  Data, not a failure: returned as `{:error, %Glider.Structure.KeepAgain{}}`,
-  and the last element of a `Glider.Structure.stream/3`.
+  The engine says it as data, not as a failure of the statement (inside a
+  transaction it leaves the transaction as it was). A call returns it as
+  `{:error, %Glider.Structure.KeepAgain{}}`; `Glider.Structure.stream/3`
+  raises it (an exception carrying the same fields), or with
+  `partial: true` gives it as its last element.
 
     * `kept`, `revision` - the keeping and its revision, where the engine
       says them.

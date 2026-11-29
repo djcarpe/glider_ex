@@ -41,7 +41,7 @@ defmodule Glider.WatermarkTest do
         assert {:ok, %Slice{changes: [], complete: true, complete_up_to: kept}} =
                  Changes.since(db, rev0)
 
-        assert [%Slice{changes: [], complete: true}] = Enum.to_list(Changes.stream(db, rev0))
+        assert [] = Enum.to_list(Changes.stream(db, rev0))
         send(self(), {:kept, kept})
         # and the transaction carries on
         assert {:ok, 1} = Glider.run(db, "CREATE (:StillWritable)")
@@ -62,7 +62,7 @@ defmodule Glider.WatermarkTest do
     assert up_to == now
     assert length(node_ids(changes)) == 40
 
-    assert db |> Changes.stream(kept, kinds: [:node]) |> Enum.flat_map(& &1.changes) |> length() ==
+    assert db |> Changes.stream(kept, kinds: [:node]) |> Enum.to_list() |> length() ==
              40
   end
 
@@ -97,7 +97,7 @@ defmodule Glider.WatermarkTest do
 
     slices =
       db
-      |> Changes.stream(rev0, kinds: [:node], limit: 2)
+      |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true)
       |> Stream.with_index()
       |> Enum.map(fn {%Slice{changes: [%Change{id: id} | _]} = s, i} ->
         # the second slice is not fetched yet
@@ -115,14 +115,14 @@ defmodule Glider.WatermarkTest do
     assert node_ids(again) == [hd(seen)]
   end
 
-  test "a stream ends with Unanswerable, as data, when the journal stops answering between slices" do
+  test "with partial: true a stream ends with Unanswerable, as data, when the journal stops between slices" do
     db = journaled()
     {:ok, rev0} = Glider.revision(db)
     for i <- 1..6, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
 
     elements =
       db
-      |> Changes.stream(rev0, kinds: [:node], limit: 2)
+      |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true)
       |> Stream.with_index()
       |> Enum.map(fn {element, i} ->
         if i == 0 do
@@ -142,14 +142,14 @@ defmodule Glider.WatermarkTest do
     db = journaled()
     {:ok, rev0} = Glider.revision(db)
     for i <- 1..6, do: Glider.run!(db, "CREATE (:N {i: $i})", i: i)
-    whole = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> Enum.flat_map(& &1.changes)
+    whole = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> Enum.to_list()
 
-    [first] = db |> Changes.stream(rev0, kinds: [:node], limit: 2) |> Enum.take(1)
+    [first] = db |> Changes.stream(rev0, kinds: [:node], limit: 2, partial: true) |> Enum.take(1)
 
     rest =
       db
       |> Changes.stream(rev0, kinds: [:node], limit: 2, after: first.after)
-      |> Enum.flat_map(& &1.changes)
+      |> Enum.to_list()
 
     assert first.changes ++ rest == whole
   end
@@ -284,6 +284,66 @@ defmodule Glider.WatermarkTest do
     }
 
     assert broken(result(["slice"], [[end_json(journal)]])) =~ "journal"
+  end
+
+  test "every row has exactly the table's width" do
+    # the second review's E1: a row narrower than the columns
+    narrow = result(["id", "color", "slice"], [[1, nil], [nil, nil, end_json()]])
+    assert broken(narrow) =~ "row 1 has 2 cells for 3 columns"
+    wide = result(["id", "slice"], [[1, 2, nil], [nil, end_json()]])
+    assert broken(wide) =~ "row 1 has 3 cells"
+    short_end = result(["id", "slice"], [[1, nil], [end_json()]])
+    assert broken(short_end) =~ "row 2 has 1 cells"
+  end
+
+  test "the fields a procedure does not fill must be null, and those it fills must be there" do
+    {:ok, %{end: journal}} =
+      Procedure.split_end(
+        result(["slice"], [[end_json(%{"watermark" => 3, "oldest" => 1})]]),
+        "x"
+      )
+
+    assert :ok = Procedure.fills(journal, "changes.since", :any)
+    # the second review's E4: freshness on the journal
+    for f <- [
+          %{"fresh" => "stale"},
+          %{"kept" => "0123456789abcdef", "fresh" => "fresh"},
+          %{"revision" => 3}
+        ] do
+      {:ok, %{end: e}} =
+        Procedure.split_end(
+          result(["slice"], [[end_json(Map.merge(%{"watermark" => 3}, f))]]),
+          "x"
+        )
+
+      assert {:error, msg} = Procedure.fills(e, "changes.since", :any)
+      assert msg =~ "the journal's end row names"
+    end
+
+    {:ok, %{end: no_watermark}} = Procedure.split_end(result(["slice"], [[end_json()]]), "x")
+    assert {:error, _} = Procedure.fills(no_watermark, "changes.since", :any)
+
+    computed = %{"revision" => 5, "fresh" => "fresh"}
+    {:ok, %{end: ok}} = Procedure.split_end(result(["slice"], [[end_json(computed)]]), "x")
+    assert :ok = Procedure.fills(ok, "structure.colors", :computed)
+    assert {:error, _} = Procedure.fills(ok, "structure.read", :kept)
+
+    for f <- [%{"watermark" => 3}, %{"oldest" => 1}] do
+      {:ok, %{end: e}} =
+        Procedure.split_end(result(["slice"], [[end_json(Map.merge(computed, f))]]), "x")
+
+      assert {:error, msg} = Procedure.fills(e, "structure.colors", :computed)
+      assert msg =~ "only the change journal gives"
+    end
+
+    {:ok, %{end: bare}} = Procedure.split_end(result(["slice"], [[end_json()]]), "x")
+    assert {:error, msg} = Procedure.fills(bare, "check.run", :computed)
+    assert msg =~ "revision and freshness"
+
+    kept = Map.merge(computed, %{"kept" => "0123456789abcdef"})
+    {:ok, %{end: k}} = Procedure.split_end(result(["slice"], [[end_json(kept)]]), "x")
+    assert :ok = Procedure.fills(k, "structure.read", :kept)
+    assert {:error, _} = Procedure.fills(k, "structure.colors", :computed)
   end
 
   test "nothing about a slice is read from the message" do

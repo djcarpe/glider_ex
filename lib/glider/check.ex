@@ -100,6 +100,9 @@ defmodule Glider.Check do
       must have, and its direction (`:out`, the default, `:in`, `:both`).
     * `:limit` - the most records this call looks at.
     * `:after` - carry on from the `after` of the previous report, as given.
+    * `:mixed` - `true` to accept a continuation after the database moved
+      (the report then says `fresh: :stale`); without it, such a slice is
+      `{:error, %Glider.Moved{}}`, since the run would describe two states.
     * `:max_millis`, `:max_steps` - the statement budget.
 
   Returns a `Glider.Check.Report`: the findings in the order the checks met
@@ -113,11 +116,20 @@ defmodule Glider.Check do
   """
   @spec run(Glider.db(), keyword()) :: {:ok, Report.t()} | {:error, String.t()}
   def run(db, opts \\ []) do
-    with {:ok, args, budget} <- Procedure.split(opts, @args, "Glider.Check.run/2"),
+    with {:ok, args, budget} <- Procedure.split(opts, @args ++ [:mixed], "Glider.Check.run/2"),
+         {mixed, args} = Keyword.pop(args, :mixed, false),
          :ok <- Procedure.positive(Keyword.get(args, :limit), "limit:"),
          {:ok, a} <-
-           Procedure.sliced(db, "check.run", args, [max_rows: @max_rows, probe: true] ++ budget) do
-      report(a)
+           Procedure.sliced(
+             db,
+             "check.run",
+             args,
+             [max_rows: @max_rows, probe: true, expect: :computed] ++ budget
+           ),
+         {:ok, report} <- report(a) do
+      if report.fresh == :stale and mixed != true,
+        do: {:error, %Glider.Moved{procedure: "check.run", revision: report.revision}},
+        else: {:ok, report}
     end
   end
 
@@ -125,10 +137,15 @@ defmodule Glider.Check do
   The checks as a stream of `Glider.Check.Report`s, one a slice of
   `:limit` records (default 10,000), fetched only as the stream is consumed.
   The handle is free between slices. Takes the options of `run/2`;
-  `:after` starts from a cursor a report gave, so a stream stopped by a
-  failure (a budget stop raises `Glider.Error`) can be carried on from the
-  last report's `after`. The last report says whether the run read one
-  state (`fresh`).
+  `:after` starts from a cursor a report gave.
+
+  Consumed in any way, it gives the reports of one whole run about one
+  state, or raises: `Glider.Moved` if the database moved after the first
+  slice (the run would describe two states), `Glider.Error` on a failure
+  (a budget stop). With `partial: true` it gives every report whatever the
+  database does, each saying `fresh: :stale` once it moved, and a stream
+  stopped by a failure can be carried on with `after:` set to the last
+  report's `after`.
 
       faults =
         db
@@ -138,24 +155,26 @@ defmodule Glider.Check do
   """
   @spec stream(Glider.db(), keyword()) :: Enumerable.t()
   def stream(db, opts \\ []) do
+    {partial, opts} = Keyword.pop(opts, :partial, false)
+
     case Procedure.split(opts, @args, "Glider.Check.stream/2") do
       {:ok, _, _} -> :ok
       {:error, reason} -> raise ArgumentError, reason
     end
 
     {start, opts} = Keyword.pop(Keyword.put_new(opts, :limit, 10_000), :after)
+    opts = if partial == true, do: [mixed: true] ++ opts, else: opts
 
     Procedure.stream(
       start,
       fn cursor ->
         with {:ok, report} <- run(db, Keyword.put(opts, :after, cursor)) do
-          {:ok, report, %{answered: true, complete: report.complete, next: report.after}, nil}
+          {:ok, report, %{complete: report.complete, next: report.after}}
         end
       end,
-      fn _element, e, _message ->
-        raise Glider.Error, message: "check.run did not answer (#{e.reason})", query: "check.run"
-      end,
-      fn reason -> raise Glider.Error, message: reason, query: "check.run" end
+      &[&1],
+      partial == true,
+      "check.run"
     )
   end
 

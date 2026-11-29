@@ -6,8 +6,11 @@ defmodule Glider.Structure.Replaced do
   are of the earlier keeping and are not a whole answer. Ask again from
   the start, without `after:`.
 
-  Data, not a failure: returned as `{:error, %Glider.Structure.Replaced{}}`,
-  and the last element of a `Glider.Structure.stream/3`.
+  The engine says it as data, not as a failure of the statement (inside a
+  transaction it leaves the transaction as it was). A call returns it as
+  `{:error, %Glider.Structure.Replaced{}}`; `Glider.Structure.stream/3`
+  raises it (an exception carrying the same fields), or with
+  `partial: true` gives it as its last element.
 
     * `kept`, `revision` - what the engine says of the record now, where it
       says it.
