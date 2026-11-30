@@ -63,7 +63,7 @@ defmodule Glider.ReviewX2Pass3Test do
     end
   end
 
-  test "continued by hand after a write, the instances are Moved unless mixed is asked for" do
+  test "the engine refuses to continue reordered instances after a write" do
     {db, opts} = instances_db()
     {:ok, first} = Structure.templates(db, opts ++ [limit: 5])
     Glider.run!(db, "MATCH (s:S {code: 'S5'}) DETACH DELETE s")
@@ -71,7 +71,7 @@ defmodule Glider.ReviewX2Pass3Test do
     assert {:error, %Glider.Structure.StaleRecord{}} =
              Structure.templates(db, opts ++ [limit: 5, after: first.after])
 
-    assert {:ok, %Slice{fresh: :stale}} =
+    assert {:error, %Glider.Moved{}} =
              Structure.templates(db, opts ++ [limit: 5, after: first.after, mixed: true])
   end
 

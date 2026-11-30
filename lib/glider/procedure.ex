@@ -84,7 +84,8 @@ defmodule Glider.Procedure do
     "restarting" => :restarting,
     "stale" => :stale,
     "replaced" => :replaced,
-    "keep_again" => :keep_again
+    "keep_again" => :keep_again,
+    "moved" => :moved
   }
 
   @journal [:not_installed, :installed, :released, :cap, :cleared, :reset, :ahead, :restarting]

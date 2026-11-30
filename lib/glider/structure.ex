@@ -108,7 +108,7 @@ defmodule Glider.Structure do
   dictionary's own apply), and the like. What counts as moved, and the
   ways to an answer on a busy database, are in `Glider.Moved`. A caller
   that accepts a mix of states passes `mixed: true` to a call continued
-  with `after:` and gets the slice, saying `fresh: :stale`.
+  with `after:`. An answer the engine can still continue says `fresh: :stale`.
 
   `stream/3` returns the answer's facts (`kept`, `revision`, `fresh`) with
   an enumerable that gives the rows of one whole answer or raises; its
@@ -123,7 +123,9 @@ defmodule Glider.Structure do
   `{:error, %Glider.Structure.KeepAgain{}}`: keep it again.
 
   Of the reasons the engine has for not answering, a caller of these
-  functions can receive `stale`, `replaced` and `keep_again`; freshness is
+  functions can receive `stale`, `replaced`, `keep_again` and `moved`. A
+  continuation whose order the engine can no longer locate returns
+  `Glider.Moved` even when `mixed: true`. Freshness is
   `:fresh` or `:stale` here (`:unknown` comes only from vector spaces,
   which this library does not wrap yet).
 
@@ -704,7 +706,7 @@ defmodule Glider.Structure do
   With `partial: true` the answer yields the `Glider.Structure.Slice`s
   themselves (each with `after`, `kept`, `revision`, `fresh`), goes on
   across a moved database (its slices say `fresh: :stale`), and ends with
-  the `Replaced`, `Stale` or `KeepAgain` as its last element instead of
+  `Replaced`, `Stale`, `KeepAgain` or `Glider.Moved` as its last element instead of
   raising: an answer that may be partial or about a mix of states, for a
   caller that handles that itself. A failure still raises, and such an
   answer can be carried on with `after:` set to the last slice's `after`.
@@ -934,6 +936,10 @@ defmodule Glider.Structure do
     continued? = Keyword.get(args, :after) != nil
 
     case Procedure.sliced(db, procedure, args, opts) do
+      {:ok, %{end: %{answered: false, reason: :moved} = e}}
+      when mixed != true and reads == :both ->
+        {:error, %StaleRecord{procedure: procedure, kept: e.kept, revision: e.revision}}
+
       {:ok, %{end: %{answered: false} = e, message: message}} ->
         {:error, cannot(e, message, procedure)}
 
@@ -961,6 +967,9 @@ defmodule Glider.Structure do
 
   defp cannot(%{reason: :keep_again} = e, message, _procedure),
     do: %KeepAgain{kept: e.kept, revision: e.revision, message: message}
+
+  defp cannot(%{reason: :moved} = e, _message, procedure),
+    do: %Glider.Moved{procedure: procedure, revision: e.revision}
 
   defp cannot(e, _message, procedure),
     do: "#{procedure} gave a reason that is not a kept record's: #{e.reason}"
