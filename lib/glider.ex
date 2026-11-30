@@ -249,6 +249,10 @@ defmodule Glider do
   end
 
   def query(db, q, params) when is_binary(q) do
+    with :ok <- not_compact(db, q), do: run_query(db, q, params)
+  end
+
+  defp run_query(db, q, params) do
     params = Map.to_list(stringify(params))
     meta = %{db: db, query: q}
 
@@ -283,7 +287,8 @@ defmodule Glider do
   end
 
   def query(db, q, params, opts) when is_binary(q) and is_list(opts) do
-    with {:ok, result} <-
+    with :ok <- not_compact(db, q),
+         {:ok, result} <-
            Native.query_bounded(
              db,
              q,
@@ -291,8 +296,8 @@ defmodule Glider do
              Keyword.get(opts, :max_rows, 10_000),
              bytes(Keyword.get(opts, :max_bytes, 8 <<< 20)),
              Keyword.get(opts, :graph, false),
-             budget(opts, :max_millis),
-             budget(opts, :max_steps)
+             {budget(opts, :max_millis), budget(opts, :max_steps)},
+             false
            ) do
       {:ok, to_result(result)}
     end
@@ -388,8 +393,17 @@ defmodule Glider do
   Stream JSONL from a server-side file. Keys and ids are remapped on disk.
   `:max_record_bytes` defaults to 1 MiB, bounded by work_mem. Each 1,000-op
   slice commits atomically; an error rolls back the current slice.
+
+  Refused inside `transaction/2` (it commits on its own, which would commit
+  the transaction's pending writes), before anything is sent: the error
+  says so, and the transaction carries on.
   """
   def import_file(db, path, opts \\ []) do
+    with :ok <- outside_transaction(db, "Glider.import_file/3"),
+         do: do_import_file(db, path, opts)
+  end
+
+  defp do_import_file(db, path, opts) do
     case Native.import_file(db, path, bytes(Keyword.get(opts, :max_record_bytes, 1 <<< 20))) do
       {:ok, {nodes, edges}} -> {:ok, %{nodes: nodes, edges: edges}}
       {:error, _} = error -> error
@@ -400,10 +414,38 @@ defmodule Glider do
   Apply one atomic slice of at most 1,000 `{cypher, params}` writes. One native
   call and one commit per slice. Errors roll back the whole slice. Call between
   slices to allow queries through; explicit transaction controls are rejected.
+
+  Refused inside `transaction/2`, where it would commit on its own, before
+  anything is sent: the error says so and the transaction carries on. Run
+  it before or after.
   """
   def write_batch(db, statements) when is_list(statements) and length(statements) <= 1000 do
-    statements = Enum.map(statements, fn {q, params} -> {q, Map.to_list(stringify(params))} end)
-    Native.write_batch(db, statements)
+    with :ok <- outside_transaction(db, "Glider.write_batch/2") do
+      statements =
+        Enum.map(statements, fn {q, params} -> {q, Map.to_list(stringify(params))} end)
+
+      Native.write_batch(db, statements)
+    end
+  end
+
+  # COMPACT commits on its own, like the imports: the same rule.
+  defp not_compact(db, q) do
+    if q =~ ~r/\A\s*COMPACT\s*;?\s*\z/i,
+      do: outside_transaction(db, "COMPACT"),
+      else: :ok
+  end
+
+  # What commits on its own cannot run inside transaction/2: refused here,
+  # before the engine sees it, so the caller's transaction carries on.
+  defp outside_transaction(db, what) do
+    if Native.in_transaction(db) do
+      {:error,
+       "#{what} commits on its own, so it cannot run inside Glider.transaction/2 " <>
+         "(it would commit the transaction's pending writes); run it before the transaction " <>
+         "begins or after it returns. The transaction is left as it was."}
+    else
+      :ok
+    end
   end
 
   @doc """
@@ -496,15 +538,49 @@ defmodule Glider do
   Commits and returns `{:ok, result}` if `fun` returns normally. Rolls back if
   it raises, throws or exits (and re-raises), or if it calls `rollback/2`
   (returning `{:error, value}`). A statement that fails inside the transaction
-  aborts it: the rest of `fun` still runs, but nothing is committed.
+  aborts it: the engine rolls it back, every later statement in it is
+  refused naming the first failure, and `transaction/2` returns
+  `{:error, "nothing was committed: ... (<the first failure>)"}`, never
+  `{:ok, _}`. The read-only wrappers (`Glider.Changes.since/3`,
+  `Glider.Check.run/2`, the reads of `Glider.Structure`, `health/2`) do not
+  abort it when they are refused or stopped, and an answer that is data (a
+  question the change journal cannot answer, a stale kept record under
+  `fresh: :require`) is not a failure at all.
 
   Calling `transaction/2` while the process already holds a transaction on
-  `db` runs `fun` inside it.
+  `db` runs `fun` inside it, and returns `{:error, "nothing will be
+  committed: ... (<the first failure>)"}` when a statement of the
+  transaction has failed (in `fun` or before it), never `{:ok, _}`: every
+  call that will not commit says so, at every depth.
+
+  Nothing in it commits before it ends. Every operation that commits on its
+  own (`checkpoint/1`, `import_jsonl/2`, `import_file/3`, `write_batch/2`,
+  and a `COMPACT` statement) is refused inside it by one rule: before
+  anything is sent, with an error that names it and says to run it before
+  the transaction begins or after it returns, and the transaction carries
+  on. (Statement text that commits on its own in another form, which this
+  library cannot recognise, is refused by the engine, and that refusal
+  aborts the transaction like any failed statement.) The
+  engine sees the transaction start (glider's `Graph::begin()`), so one it
+  rolled back itself (a failed write hook, a memory graph past
+  `:max_memory`) cannot commit in part either.
   """
   @spec transaction(db(), (-> result)) :: {:ok, result} | {:error, term()} when result: term()
   def transaction(db, fun) when is_function(fun, 0) do
     if Native.in_transaction(db) do
-      {:ok, fun.()}
+      result = fun.()
+
+      # Joined to the caller's: if a statement failed, nothing in it will
+      # commit, and this call says so as the outermost will.
+      case Native.transaction_failure(db) do
+        nil ->
+          {:ok, result}
+
+        first ->
+          {:error,
+           "nothing will be committed: the transaction was aborted by an earlier error " <>
+             "(#{first}); the outermost transaction/2 rolls it back"}
+      end
     else
       # A span around the whole transaction: with Glider.OpenTelemetry its
       # statements become children of it.
@@ -578,13 +654,18 @@ defmodule Glider do
 
       {"type":"node","id":1,"labels":["Person"],"props":{"name":"Ada"}}
       {"type":"edge","from":1,"to":2,"label":"KNOWS","props":{}}
+
+  Refused inside `transaction/2` (an import commits on its own), before
+  anything is sent: the error says so, and the transaction carries on.
   """
   @spec import_jsonl(db(), String.t()) ::
           {:ok, {non_neg_integer(), non_neg_integer()}} | {:error, String.t()}
   def import_jsonl(db, jsonl) when is_binary(jsonl) do
-    instrument(:import, %{db: db, bytes: byte_size(jsonl)}, fn ->
-      Native.import_jsonl(db, jsonl)
-    end)
+    with :ok <- outside_transaction(db, "Glider.import_jsonl/2") do
+      instrument(:import, %{db: db, bytes: byte_size(jsonl)}, fn ->
+        Native.import_jsonl(db, jsonl)
+      end)
+    end
   end
 
   @doc "Dump the whole graph as JSON Lines, re-importable by `import_jsonl/2`."
@@ -632,26 +713,169 @@ defmodule Glider do
   end
 
   @doc """
-  Node, edge, label and index counts, as a map. A database opened with
+  Node, edge, label and index counts, as a map, with the database's
+  `"revision"` and `"generation"` (see `revision/2`). A database opened with
   `:hot_size` adds the hot set's counters: `"hot_capacity"`, `"hot_pages"`,
   `"hot_hits"`, `"promotions"`, `"demotions"` and `"prewarmed"` (pages
   loaded at open from the list a previous open left). The page cache's
-  traffic is in `Glider.Telemetry.metrics/1`.
+  traffic is in `Glider.Telemetry.metrics/1`. When the engine has
+  recorded a storage read error, `"integrity_error"` holds it, whether or
+  not `health/2` saw it first; it is left in place, so the next statement
+  still fails with it.
+
+  Two databases holding the same graph report the same counts, but not
+  necessarily the same revision, generation or sizes: those describe the
+  history and storage of the one database.
   """
   @spec stats(db()) :: {:ok, map()} | {:error, String.t()}
   def stats(db) do
-    with {:ok, r} <- query(db, "STATS") do
-      {:ok, Map.new(r.rows, fn [k, v] -> {k, v} end)}
+    # A read error the engine recorded is moved onto the handle first (as
+    # health/2 does), so it is reported here the same whether or not a
+    # probe took it from the engine before; it stays for the next statement.
+    with {:ok, kept} <- Native.read_error(db),
+         {:ok, r} <- query(db, "STATS") do
+      stats = Map.new(r.rows, fn [k, v] -> {k, v} end)
+      {:ok, if(kept, do: Map.put_new(stats, "integrity_error", kept), else: stats)}
     end
   end
 
   @doc """
+  The database's revision: a number that grows with every committed
+  transaction that changed something, and with nothing else (not a write
+  that changes nothing, a checkpoint, a reopen or a restore). It is durable,
+  and a replica that has replayed the same transactions reports the same
+  one. Keep it beside anything derived from the graph; if it is the same
+  later, nothing has changed since. `Glider.Changes` says what did.
+
+      {:ok, rev} = Glider.revision(db)
+      {:ok, 1} = Glider.run(db, "CREATE (:Note)")
+      {:ok, later} = Glider.revision(db)
+      true = later > rev
+
+  The number is a log position, not a count, so it grows by more than one
+  a change. With `generation/2` it names one state along one line of
+  history: a copy restored from a replica and then written to is a second
+  line, so a consumer that keys what it keeps by the pair treats a restore
+  as a new source. Cheap: it reads counters the engine keeps, as `stats/1`
+  does. Takes `:max_millis` and `:max_steps` like every procedure wrapper.
+  """
+  @spec revision(db(), keyword()) :: {:ok, non_neg_integer()} | {:error, String.t()}
+  def revision(db, opts \\ []) do
+    with {:ok, s} <- stats_bounded(db, opts, [], "Glider.revision/2"), do: {:ok, s["revision"]}
+  end
+
+  @doc """
+  The database's lineage: 32 hex digits naming its line of history, kept
+  by replicas and restores (all zeros for a memory graph without a log).
+  See `revision/2`.
+
+      {:ok, "00000000000000000000000000000000"} = Glider.generation(db)
+  """
+  @spec generation(db(), keyword()) :: {:ok, String.t()} | {:error, String.t()}
+  def generation(db, opts \\ []) do
+    with {:ok, s} <- stats_bounded(db, opts, [], "Glider.generation/2"),
+         do: {:ok, s["generation"]}
+  end
+
+  @doc """
+  One cheap call to run before relying on a graph: its revision and
+  lineage, node and edge counts, memory and file sizes, which extensions
+  are installed, the change journal's status when it is installed (oldest
+  revision it answers for, entries, cap), and whether the engine has
+  recorded a storage read error. Returns a `Glider.Health`.
+
+      {:ok, %Glider.Health{revision: rev, read_error: nil, changes: %Glider.Changes.Status{oldest: oldest}}} =
+        Glider.health(db)
+
+  It runs no scan of the graph: the counts are the engine's own counters.
+  The one thing it reads that grows with the data is the change journal,
+  whose status counts its entries (a few milliseconds for a few hundred
+  thousand; at most its cap); `changes: false` leaves the journal out.
+  `:max_millis` and `:max_steps` are passed to every statement it runs.
+
+  A read error is a page that failed to read (a checksum, a short file).
+  The engine records the first one and the next statement fails with it.
+  `health` reports it in full and leaves it in place, so that statement
+  still fails; run `glider <db> verify`. Inside a transaction it changes
+  nothing: none of its statements writes, and none of their failures
+  aborts the transaction.
+
+  What it does not tell you: whether the graph is whole. Counters can
+  disagree with the records, an edge can point at a node that is gone, and
+  derived data can drift from its graph, all without a read error. That
+  takes a walk over every record: `Glider.Check.run/2`.
+  """
+  @spec health(db(), keyword()) :: {:ok, Glider.Health.t()} | {:error, String.t()}
+  def health(db, opts \\ []) do
+    with {:ok, args, budget} <- Glider.Procedure.split(opts, [:changes], "Glider.health/2"),
+         probe = [probe: true] ++ budget,
+         {:ok, read_error} <- Native.read_error(db),
+         {:ok, stats} <- stats_bounded(db, budget, [probe: true], "Glider.health/2"),
+         {:ok, installed} <- installed_extensions(db, probe),
+         {:ok, changes} <-
+           changes_status(db, installed, Keyword.get(args, :changes, true), budget),
+         {:ok, later} <- Native.read_error(db) do
+      memory =
+        stats["memory_bytes"] ||
+          (stats["cached_pages"] && stats["page_size"] &&
+             stats["cached_pages"] * stats["page_size"])
+
+      {:ok,
+       %Glider.Health{
+         revision: stats["revision"],
+         generation: stats["generation"],
+         nodes: stats["nodes"],
+         edges: stats["edges"],
+         memory_bytes: memory,
+         max_memory: stats["max_memory"],
+         file_bytes: stats["file_bytes"],
+         log_bytes: stats["log_bytes"],
+         extensions: installed,
+         changes: changes,
+         read_error: stats["integrity_error"] || read_error || later
+       }}
+    end
+  end
+
+  # `opts` are the caller's (only the budget is allowed); `internal` the
+  # binding's own (`probe: true`), never taken from a caller.
+  defp stats_bounded(db, opts, internal, what) do
+    with {:ok, [], budget} <- Glider.Procedure.split(opts, [], what),
+         {:ok, r} <- Glider.Procedure.statement(db, "STATS", [], nil, internal ++ budget) do
+      {:ok, Map.new(r.rows, fn [k, v] -> {k, v} end)}
+    end
+  end
+
+  defp installed_extensions(db, opts) do
+    with {:ok, r} <- Glider.Procedure.statement(db, "SHOW EXTENSIONS", [], nil, opts) do
+      {:ok,
+       for(
+         [name, _available, version, _summary] <- r.rows,
+         version != nil,
+         do: %{name: name, version: version}
+       )}
+    end
+  end
+
+  defp changes_status(db, installed, true, budget) do
+    if Enum.any?(installed, &(&1.name == "changes")),
+      do: Glider.Changes.status(db, budget),
+      else: {:ok, nil}
+  end
+
+  defp changes_status(_db, _installed, _skip, _budget), do: {:ok, nil}
+
+  @doc """
   Fold the write-ahead log into the database pages and reclaim its space.
-  A no-op for in-memory graphs. Not allowed inside a transaction.
+  A no-op for in-memory graphs. Refused inside `transaction/2` before
+  anything is sent, like every operation that commits on its own: the
+  error says so and the transaction carries on.
   """
   @spec checkpoint(db()) :: :ok | {:error, String.t()}
   def checkpoint(db) do
-    instrument(:checkpoint, %{db: db}, fn -> unwrap_ok(Native.checkpoint(db)) end)
+    with :ok <- outside_transaction(db, "Glider.checkpoint/1") do
+      instrument(:checkpoint, %{db: db}, fn -> unwrap_ok(Native.checkpoint(db)) end)
+    end
   end
 
   @doc """
