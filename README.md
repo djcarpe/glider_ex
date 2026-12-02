@@ -59,6 +59,8 @@ mix test
 | `Glider.Check` | is the graph whole: `install/1`, `run/2`, `stream/2` |
 | `Glider.Structure` | which nodes are built alike and which shapes repeat: `colors/2`, `classes/2`, kept colourings (`read/3`, `stored/2`, `drop/3`), `templates/2`, `expand/3`, `paths/2`, `plan/2`, kept dictionaries (`dictionaries/2`, `drop_dictionary/3`), `stream/3` |
 | `Glider.Structure.compact/4`, `dictionary_text/3` | a selection of nodes in the compact notation `glider-compact/1`, written with a kept dictionary, and the dictionary's own text |
+| `Glider.Vector` | named vector spaces beside the graph: `create/3`, `index/3`, `put/3`, `search/3`, `similar/3`, `stale/3`, `complete/3`, and source-hash maintenance |
+| `Glider.Context` | bounded graph retrieval, with optional scope, weighted and vector seeds, and structured answer facts |
 | `Glider.checkpoint/1` | fold the write-ahead log into the pages |
 | `Glider.poll_replication/1` | serve a replicator's request on an idle handle |
 | `Glider.close/1` | release the graph and its file lock |
@@ -146,12 +148,59 @@ ctx.refs      #=> ["n1", "n2", "n3", "n5"]
 # a follow-up spends its budget on what the model has not seen yet
 {:ok, more} = Glider.Context.retrieve(db, seeds: ["n2"], seen: ctx.refs, budget: 800)
 {:ok, why} = Glider.Context.paths(db, "n1", "n9")
+
+# Structured retrieval is selected by data: true or
+# a scope, weighted seeds, vector seeds, or identity.
+{:ok, answer} = Glider.Context.retrieve(db,
+  query: "Ada Lovelace", scope_labels: ["Person"], data: true, budget: 800)
+answer.result.text
+answer.revision       # nil under a scope, unless database_facts: true
+answer.left_out       # bounded work the context could not show
+answer.seeds          # provenance and weight of each seed
 ```
 
 The functions work in queries too: `RETURN context.card(p)`, and
 `call(:"context.search", query: "...")` in `Glider.Query`. Arguments are
 passed as parameters and checked against the procedure's; see glider's
 `docs/EXTENSIONS.md` for all of them.
+
+For indexed vector seeds, build the cosine index with `Glider.Vector.index/3`
+and pass `vector_probes: 384` with `vector_space:` and `vector:` (or
+`vector_of:`). This selects approximate retrieval; without it, vector seeds
+use an exact scan. A scope withholds database revision and space completion
+revision from the result. Pass `database_facts: true` only when the application
+needs those facts and will keep them out of model-visible context.
+
+## Vector spaces
+
+`Glider.Vector` calls the engine's `vector` extension. Vectors stay in the
+database beside the graph; search and freshness decisions are engine results.
+Install `changes` first if the application needs to distinguish fresh from
+stale vectors.
+
+```elixir
+:ok = Glider.Changes.install(db)
+:ok = Glider.Vector.install(db)
+{:ok, _} = Glider.Vector.create(db, "text", dims: 2, labels: ["Person"])
+{:ok, _} = Glider.Vector.put(db, "text",
+  ids: [1], vectors: [[0.8, 0.6]], hashes: ["source-digest"])
+{:ok, _} = Glider.Vector.index(db, "text")
+{:ok, hits} = Glider.Vector.search(db, "text", vector: [0.8, 0.6], top: 10)
+hits.rows             # [%{"id" => 1, "score" => 1.0, "state" => "fresh"}]
+hits.fresh            # :fresh, :stale or :unknown for the space
+{:ok, stale} = Glider.Vector.stale(db, "text", limit: 100)
+# Continue with after: stale.after until stale.complete is true.
+```
+
+`probes: n` on `search/3` or `similar/3` uses the built cosine index and can
+omit a closer vector. Search without probes is exact. `search/3` also accepts
+`scope_labels:`, `required_label:`, `scope_workspaces:`,
+`scope_no_workspace:`, `scope_owners:` and `include_hash: true`. These filters
+are applied before ranking, and the last option adds `"hash"` to each hit.
+
+`fresh: :require` returns a structured `{:error, %{reason: :stale, ...}}`
+when the engine cannot establish freshness. A search can report `:unknown`
+until `Glider.Vector.complete/3` records a current space.
 
 ## Derived data: revision, changes, checks, structure, health
 

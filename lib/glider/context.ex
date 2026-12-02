@@ -26,6 +26,7 @@ defmodule Glider.Context do
   """
 
   @type db :: Glider.db()
+  alias Glider.Procedure
 
   @typedoc "A `retrieve` or `paths` result in text form."
   @type text_result :: %{
@@ -38,7 +39,11 @@ defmodule Glider.Context do
         }
 
   @retrieve ~w(query seeds budget depth types type dir labels props exclude seen format alpha normalize
-               max_chars max_fanout epsilon top label keys)a
+               max_chars max_fanout epsilon top label keys scan weights scope_labels scope_key
+               scope_values vector_space vector vector_of vector_from vector_top vector_probes
+               vector_weight fresh identity database_facts data)a
+  @new ~w(weights scope_labels scope_key scope_values vector_space vector vector_of vector_from
+           vector_top vector_probes vector_weight fresh identity database_facts data)a
   @search ~w(label keys top scan)a
   @paths ~w(k depth types type dir labels props exclude budget max_chars)a
   @index ~w(labels label keys)a
@@ -83,10 +88,80 @@ defmodule Glider.Context do
 
   The default text form returns `t:text_result/0`. `format: "json"` returns
   the decoded `%{"nodes" => ..., "edges" => ...}`; `format: "rows"` one map
-  per node with its score and hops.
+  per node with its score and hops. Supplying `data: true`, scope, weights,
+  vector seeds or identity returns the structured shape of `retrieve_data/2`.
   """
   @spec retrieve(db(), keyword()) :: {:ok, text_result() | map() | [map()]} | {:error, String.t()}
   def retrieve(db, opts) do
+    if Enum.any?(Keyword.keys(opts), &(&1 in @new)) do
+      retrieve_data(db, opts)
+    else
+      retrieve_legacy(db, opts)
+    end
+  end
+
+  @doc """
+  Retrieve with the engine's structured answer, including revision, omitted
+  work, seed provenance and the vector space's freshness. `revision` is the
+  graph revision read by the call; `space_revision` is the space's recorded
+  completion revision, or nil until one is recorded. Under a scope both
+  revisions are nil unless `database_facts: true` is supplied. The latter
+  exposes database-wide facts to the application and should not be included
+  in a model-visible answer. `retrieve/2` also returns this shape when any
+  new retrieval option is supplied.
+  """
+  def retrieve_data(db, opts) do
+    with {:ok, r} <- sliced_retrieve(db, Keyword.put(opts, :data, true)) do
+      if r.end.answered do
+        result =
+          case to_string(Keyword.get(opts, :format, "text")) do
+            "rows" ->
+              Procedure.maps(r.columns, r.rows) |> Enum.map(&decode_row/1)
+
+            "json" ->
+              r.rows |> hd() |> hd() |> :json.decode()
+
+            _ ->
+              row = Procedure.maps(r.columns, r.rows) |> hd()
+              text_result(row["context"], row["tokens"], row["nodes"], row["edges"], r.message)
+          end
+
+        data =
+          case to_string(Keyword.get(opts, :format, "text")) do
+            "rows" -> List.first(result) || %{}
+            _ -> Procedure.maps(r.columns, r.rows) |> hd()
+          end
+
+        {:ok,
+         %{
+           result: result,
+           budget: data["budget"] || Keyword.get(opts, :budget, 1_000),
+           revision: data["revision"],
+           space_revision: r.end.revision,
+           reached: data["reached"],
+           seeds: decode_json(data["seeds"]) || row_values(result, "seed"),
+           left_out: decode_json(data["left_out"]),
+           expand: decode_json(data["expand"]) || row_values(result, "left"),
+           space: data["space"],
+           statistics: data["statistics"],
+           kept: r.end.kept,
+           fresh: r.end.fresh,
+           message: r.message
+         }}
+      else
+        {:error,
+         %{
+           reason: r.end.reason,
+           kept: r.end.kept,
+           revision: r.end.revision,
+           fresh: r.end.fresh,
+           message: r.message
+         }}
+      end
+    end
+  end
+
+  defp retrieve_legacy(db, opts) do
     with {:ok, r} <- call(db, "retrieve", opts, @retrieve) do
       case to_string(Keyword.get(opts, :format, "text")) do
         "rows" ->
@@ -104,6 +179,31 @@ defmodule Glider.Context do
           {:ok, text_result(text, tokens, nodes, edges, r.message)}
       end
     end
+  end
+
+  defp sliced_retrieve(db, opts) do
+    with {:ok, args, budget} <- Procedure.split(opts, @retrieve, "Glider.Context.retrieve/2"),
+         {:ok, r} <- Procedure.call(db, "context.retrieve", args, budget) do
+      # A vector space has no recorded completion revision until complete/2
+      # succeeds, so its end row can have a nil revision and unknown freshness.
+      Procedure.split_end(r, "context.retrieve")
+    end
+  end
+
+  defp decode_json(nil), do: nil
+  defp decode_json(value) when is_binary(value), do: :json.decode(value)
+  defp decode_json(value), do: value
+
+  defp row_values(rows, key) when is_list(rows),
+    do: Enum.flat_map(rows, fn row -> if row[key] == nil, do: [], else: [row[key]] end)
+
+  defp row_values(_result, _key), do: nil
+
+  defp decode_row(row) do
+    row
+    |> Map.update("seed", nil, &decode_json/1)
+    |> Map.update("left", nil, &decode_json/1)
+    |> Map.update("left_out", nil, &decode_json/1)
   end
 
   @doc "Up to `k:` (3) shortest paths between two nodes, with the nodes on them."
