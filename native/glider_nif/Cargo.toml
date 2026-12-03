@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 rustler = "0.37"
 # glider itself has no dependencies; this crate adds rustler, which is exactly
 # why the bindings live outside the glider tree.
-glider = { path = "../../../glider" }
+glider = { git = "https://github.com/djcarpe/glider.git", rev = "0c4346da8bdb98e0da097bda93fe5b59ab0c5465" }
 
 [profile.release]
 opt-level = 3

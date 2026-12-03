@@ -5,7 +5,7 @@ defmodule Glider.Structure do
 
   It reports and never merges: two stations of one design are two
   stations, and nothing here adds, deletes, connects or relabels a node.
-  The only writes are the ones asked for: `store:` keeps a colouring or a
+  The only writes are the ones asked for: `store:` keeps a colouring, a quotient or a
   dictionary in the extension's own keyspace, `write:` sets a colour as a
   node property.
 
@@ -46,6 +46,8 @@ defmodule Glider.Structure do
     * Templates (`templates/2`, `expand/3`): shapes that repeat along a
       hierarchy, their instances, and each instance rebuilt from the
       definition.
+    * Quotients (`quotient/2`, `quotients/2`, `drop_quotient/3`) group nodes
+      and edges and give each class or edge row an expansion handle.
     * Path patterns and chains (`paths/2`).
     * The plan (`plan/2`): which templates and chain patterns make a text
       shorter, measured by writing it both ways. Kept dictionaries:
@@ -73,8 +75,8 @@ defmodule Glider.Structure do
 
   ## Slices and streams
 
-  `colors/2`, `classes/2`, `read/3`, `templates/2`, `expand/3`, `paths/2`
-  and `plan/2` answer a slice at a time (at most 9,999 rows and the
+  `colors/2`, `classes/2`, `read/3`, `templates/2`, `expand/3`, `paths/2`,
+  `quotient/2` and `plan/2` answer a slice at a time (at most 9,999 rows and the
   engine's end row a call; `limit:` lowers it). Pass `after` back exactly
   as given with the same other options for the next slice, or use
   `stream/3`.
@@ -84,6 +86,8 @@ defmodule Glider.Structure do
   | call | reads | between two slices, by default |
   |---|---|---|
   | `read/3` | a kept colouring's rows only | one keeping is one state: kept again or dropped is `Replaced`; a graph write only makes it say `fresh: :stale` |
+  | `quotient/2` with `name:` | one kept quotient | as `read/3` |
+  | `expand/3` with a kept quotient handle | the kept definition and current graph members | as a kept dictionary and its live instances |
   | `classes/2` with `by: :colors, colors:` | a kept colouring's rows only | as `read/3` |
   | `read/3`, `classes(by: :colors, colors:)` with `identity:` | a kept colouring, and identity values from the graph now | `Replaced`; `Glider.Moved` if the record turns stale during the answer; `Glider.Structure.StaleRecord` if it was not fresh when the answer began |
   | `templates/2`, `expand/3`, `plan/2` with `dictionary:` | a kept dictionary, and which nodes are instances from the graph now | as the row above |
@@ -213,6 +217,8 @@ defmodule Glider.Structure do
     :limit,
     :mixed
   ]
+  @partition ~w(by key colors depth max_depth props label labels types dir)a
+  @quotient @partition ++ [:store, :name, :text, :fresh, :after, :limit, :mixed]
   @expand [
     :root,
     :dictionary,
@@ -243,6 +249,7 @@ defmodule Glider.Structure do
     :max_nodes,
     :identity,
     :by,
+    :quotient,
     :lambda,
     :store,
     :dictionary,
@@ -399,6 +406,52 @@ defmodule Glider.Structure do
          do: :ok
   end
 
+  @doc """
+  Compute a quotient by labels, property or colours. With `store:` the single
+  summary row identifies the keeping. With `name:` read its class and edge
+  rows (or `text: true` lines) and their freshness in one statement.
+  Pass the slice's opaque `after` with the same options to continue.
+
+      {:ok, db} = Glider.open()
+      :ok = Glider.Structure.install(db)
+      {:ok, %{rows: [], complete: true}} = Glider.Structure.quotient(db)
+  """
+  @spec quotient(Glider.db(), keyword()) :: {:ok, Slice.t()} | {:error, term()}
+  def quotient(db, opts \\ []) do
+    with {:ok, args, budget} <- Procedure.split(opts, @quotient, "Glider.Structure.quotient/2"),
+         :ok <- limit(args),
+         :ok <- effective(:quotient, args) do
+      slice(db, "structure.quotient", args, budget, reads_of(:quotient, args))
+    end
+  end
+
+  @doc """
+  List kept quotient definitions, sizes and freshness as column-keyed maps.
+
+      {:ok, db} = Glider.open()
+      :ok = Glider.Structure.install(db)
+      {:ok, []} = Glider.Structure.quotients(db)
+  """
+  def quotients(db, opts \\ []) do
+    with {:ok, [], budget} <- Procedure.split(opts, [], "Glider.Structure.quotients/2"),
+         {:ok, r} <- Procedure.call(db, "structure.quotients", [], [probe: true] ++ budget),
+         do: {:ok, Procedure.maps(r.columns, r.rows)}
+  end
+
+  @doc """
+  Forget a kept quotient and invalidate its handles.
+
+      {:ok, db} = Glider.open()
+      :ok = Glider.Structure.install(db)
+      {:ok, _} = Glider.Structure.quotient(db, store: "plant")
+      :ok = Glider.Structure.drop_quotient(db, "plant")
+  """
+  def drop_quotient(db, name, opts \\ []) when is_binary(name) do
+    with {:ok, [], budget} <- Procedure.split(opts, [], "Glider.Structure.drop_quotient/3"),
+         {:ok, _} <- Procedure.call(db, "structure.drop", [quotient: name], budget),
+         do: :ok
+  end
+
   # ------------------------------------------------------------ templates
 
   @doc """
@@ -438,6 +491,10 @@ defmodule Glider.Structure do
   interior (`of: "chain:<id>"`), rebuilt from the definition after checking
   each root in full; one slice of the answer.
 
+  For a quotient row, pass its `handle`. For a computed quotient, repeat its
+  partition arguments. A kept quotient handle identifies its own keeping and
+  accepts `fresh: :require` when the caller needs current membership.
+
   A slice holds whole instances (unless one alone is larger than the
   slice), and every row names its root. A call returns at most `limit:`
   rows (2,000 by default, since these rows carry every label and value; at
@@ -466,12 +523,13 @@ defmodule Glider.Structure do
   @spec expand(Glider.db(), String.t(), keyword()) ::
           {:ok, Slice.t()} | {:error, cannot() | String.t()}
   def expand(db, of, opts \\ []) when is_binary(of) do
-    with {:ok, args, budget} <- Procedure.split(opts, @expand, "Glider.Structure.expand/3"),
+    with {:ok, args, budget} <-
+           Procedure.split(opts, expand_options(of), "Glider.Structure.expand/3"),
          :ok <- limit(args),
          :ok <- effective({:expand, of}, args),
          args = Keyword.put_new(args, :limit, @expand_rows),
          {:ok, s} <-
-           slice(db, "structure.expand", [of: of] ++ args, budget, reads(args, :dictionary)) do
+           slice(db, "structure.expand", [of: of] ++ args, budget, reads_of({:expand, of}, args)) do
       {:ok, %{s | rows: Enum.map(s.rows, &props_map/1)}}
     end
   end
@@ -512,6 +570,9 @@ defmodule Glider.Structure do
   `:lambda`, `:store` (keep the chosen dictionary under a name),
   `:dictionary` (write with a kept one), `:fresh`, `:text` (`:compact`,
   `:plain` or `:dictionary`), `:find`, `:after`, `:limit`, `:mixed`, and the budget.
+
+  Pass `quotient:` with a kept name to weigh its lossy summary against the
+  whole graph. Use `text: :quotient` to include the candidate text.
 
   Returns a `Glider.Structure.Plan`; given `dictionary:`, its `kept`,
   `revision` and `fresh` say which keeping was used and how it stands.
@@ -682,7 +743,7 @@ defmodule Glider.Structure do
   string. So a stale kept record is never consumed without the caller
   having been handed `fresh: :stale`.
 
-  `procedure` is `:colors`, `:classes`, `:templates`, `:paths`,
+  `procedure` is `:colors`, `:classes`, `:templates`, `:paths`, `:quotient`,
   `{:read, name}` for a kept colouring, or `{:expand, of}`; `opts` are that
   function's (`store:`, `write:` and `mixed:` are refused). `:after` starts
   from a cursor a slice gave.
@@ -776,18 +837,36 @@ defmodule Glider.Structure do
   defp reads_of({:read, _}, args), do: reads(args, :always)
   defp reads_of(:classes, args), do: reads(args, :colors)
   defp reads_of(:templates, args), do: reads(args, :dictionary)
+  defp reads_of(:quotient, args), do: if(args[:name], do: :kept, else: :graph)
+  defp reads_of({:expand, "q." <> _}, _args), do: :both
   defp reads_of({:expand, _}, args), do: reads(args, :dictionary)
   defp reads_of(_, _args), do: :graph
 
   defp streamable(db, procedure) do
     case procedure do
-      :colors -> {:ok, @colors, &colors(db, &1), "colors/2"}
-      :classes -> {:ok, @classes, &classes(db, &1), "classes/2"}
-      :templates -> {:ok, @templates, &templates(db, &1), "templates/2"}
-      :paths -> {:ok, @paths, &paths(db, &1), "paths/2"}
-      {:read, name} when is_binary(name) -> {:ok, @read, &read(db, name, &1), "read/3"}
-      {:expand, of} when is_binary(of) -> {:ok, @expand, &expand(db, of, &1), "expand/3"}
-      other -> {:error, "Glider.Structure.stream/3 cannot stream #{inspect(other)}"}
+      :colors ->
+        {:ok, @colors, &colors(db, &1), "colors/2"}
+
+      :quotient ->
+        {:ok, @quotient, &quotient(db, &1), "quotient/2"}
+
+      :classes ->
+        {:ok, @classes, &classes(db, &1), "classes/2"}
+
+      :templates ->
+        {:ok, @templates, &templates(db, &1), "templates/2"}
+
+      :paths ->
+        {:ok, @paths, &paths(db, &1), "paths/2"}
+
+      {:read, name} when is_binary(name) ->
+        {:ok, @read, &read(db, name, &1), "read/3"}
+
+      {:expand, of} when is_binary(of) ->
+        {:ok, expand_options(of), &expand(db, of, &1), "expand/3"}
+
+      other ->
+        {:error, "Glider.Structure.stream/3 cannot stream #{inspect(other)}"}
     end
   end
 
@@ -857,6 +936,21 @@ defmodule Glider.Structure do
 
   # Options the engine would ignore in this combination are refused before
   # anything is sent, saying which option is missing or does nothing.
+  defp expand_options("q." <> _), do: [:fresh, :after, :limit, :mixed]
+  defp expand_options("q-" <> _), do: @partition ++ [:after, :limit, :mixed]
+  defp expand_options(_), do: @expand
+
+  defp effective({:expand, "q." <> _}, _args), do: :ok
+  defp effective({:expand, "q-" <> _}, _args), do: :ok
+
+  defp effective(:quotient, args) do
+    cond do
+      args[:name] -> none(args, [:store | @partition], "quotient/2 reading a kept quotient")
+      args[:store] -> none(args, [:after, :limit, :text, :fresh], "quotient/2 keeping a quotient")
+      true -> none(args, [:fresh], "quotient/2 computing a quotient")
+    end
+  end
+
   defp effective(:classes, args) do
     kept? = is_binary(Keyword.get(args, :colors))
 
