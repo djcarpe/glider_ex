@@ -120,6 +120,27 @@ defmodule Glider.Procedure do
   end
 
   @doc false
+  # One native page, including a writing run's progress or a structured refusal.
+  def page(db, name, opts, allowed, flags) do
+    with {:ok, args, budget} <- split(opts, allowed, name),
+         :ok <- positive(args[:limit], "limit:"),
+         {:ok, answer} <- sliced(db, name, args, flags ++ budget) do
+      e = answer.end
+      facts = Map.take(e, [:kept, :revision, :fresh])
+
+      page =
+        Map.merge(facts, %{
+          rows: maps(answer.columns, answer.rows),
+          complete: e.complete,
+          after: e.next,
+          message: answer.message
+        })
+
+      if e.answered, do: {:ok, page}, else: {:error, Map.put(page, :reason, e.reason)}
+    end
+  end
+
+  @doc false
   def split_end(%{columns: columns, rows: rows} = r, procedure) do
     with {:ok, own} <- own_columns(columns, procedure),
          {:ok, body, last} <- last_row(rows, procedure),

@@ -27,3 +27,4 @@ glider_ex-*.tar
 /native/glider_nif/target/
 # The rlib Rustler copies beside the NIF; nothing loads it.
 /priv/native/glider.so
+/priv/native/glider_nif.so

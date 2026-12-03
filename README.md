@@ -1,6 +1,6 @@
 # Glider
 
-Elixir bindings for [glider](../glider), an embeddable property-graph database
+Elixir bindings for [glider](https://github.com/djcarpe/glider), an embeddable property-graph database
 with built-in graph algorithms, linked into the BEAM as a Rustler NIF.
 
 No server, no port process, no socket. A query is a function call.
@@ -22,11 +22,11 @@ No server, no port process, no socket. A query is a function call.
 
 ```elixir
 def deps do
-  [{:glider_ex, path: "../glider_ex"}]
+  [{:glider_ex, github: "djcarpe/glider_ex"}]
 end
 ```
 
-Building needs a Rust toolchain; the glider engine itself has no dependencies,
+Cargo fetches the engine at the revision pinned by this binding. Building needs a Rust toolchain; the glider engine itself has no dependencies,
 and Rustler is added only here — which is exactly why these bindings live
 outside the glider tree.
 
@@ -35,6 +35,10 @@ mix deps.get
 mix compile
 mix test
 ```
+
+## Native graph analysis
+
+Use `Glider.Structure.quotient/2` for class and edge summaries, `Glider.Embed.wl/3` for resumable WL embeddings, and `Glider.Algorithms` for Louvain, personalized PageRank and Steiner trees. See [the runnable agent example](examples/ragentic_graph.exs) for bounded calls, expansion handles and vector completion.
 
 ## API
 
